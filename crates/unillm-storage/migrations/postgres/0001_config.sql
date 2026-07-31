@@ -35,12 +35,12 @@ CREATE TABLE models (
 );
 
 CREATE TABLE routes (
+  id           UUID    PRIMARY KEY DEFAULT gen_random_uuid(),
   alias        TEXT    NOT NULL,
   tenant_id    UUID,                                   -- NULL = global default
   provider     TEXT    NOT NULL,
   native_model TEXT    NOT NULL,
   fallback     JSONB   NOT NULL DEFAULT '[]',          -- [{provider,native_model}, ...]
   priority     INT     NOT NULL DEFAULT 0,
-  enabled      BOOLEAN NOT NULL DEFAULT true,
-  PRIMARY KEY (alias, tenant_id)
+  enabled      BOOLEAN NOT NULL DEFAULT true
 );
