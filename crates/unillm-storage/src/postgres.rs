@@ -583,11 +583,11 @@ impl LogStore for PostgresStore {
         }
         qb.push(
             " AS k, COUNT(*) AS requests,
-              COALESCE(SUM(u.input_tokens), 0)  AS input_tokens,
-              COALESCE(SUM(u.output_tokens), 0) AS output_tokens,
-              COALESCE(SUM(u.cache_read), 0)    AS cache_read,
-              COALESCE(SUM(u.cache_creation), 0) AS cache_creation,
-              SUM(u.cost_usd)                   AS cost_usd
+              COALESCE(SUM(u.input_tokens), 0)::BIGINT  AS input_tokens,
+              COALESCE(SUM(u.output_tokens), 0)::BIGINT AS output_tokens,
+              COALESCE(SUM(u.cache_read), 0)::BIGINT    AS cache_read,
+              COALESCE(SUM(u.cache_creation), 0)::BIGINT AS cache_creation,
+              SUM(u.cost_usd)::DOUBLE PRECISION         AS cost_usd
              FROM request_logs l LEFT JOIN usage u ON u.request_log_id = l.id WHERE 1=1",
         );
         if let Some(k) = key_id {

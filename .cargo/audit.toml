@@ -1,0 +1,5 @@
+[advisories]
+ignore = [
+  # chrono 0.4.46 is marked unmaintained upstream with no drop-in patched version yet.
+  "RUSTSEC-2026-0543",
+]
