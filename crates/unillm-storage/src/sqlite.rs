@@ -1,13 +1,13 @@
 //! SQLite backend (`DESIGN.md` §11.2 fallback/dev) for the config tables.
 //!
 //! UUIDs and JSON columns are stored as `TEXT` (§11.3 SQLite shapes); this module parses them back
-//! to typed Rust at the row boundary. Timestamps bind via sqlx's `chrono` support (RFC3339 `TEXT`).
+//! to typed Rust at the row boundary. Timestamps bind via sqlx's `time` support (RFC3339 `TEXT`).
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use std::str::FromStr;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::error::StoreError;
@@ -198,7 +198,7 @@ fn plugin_from_row(row: &SqliteRow) -> Result<PluginRow, StoreError> {
 impl KeyStore for SqliteStore {
     async fn create_key(&self, new: NewVirtualKey) -> Result<VirtualKey, StoreError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let scopes = json_str(&new.scopes);
         let allow = new.model_allowlist.as_ref().map(json_str);
         sqlx::query(
@@ -305,7 +305,11 @@ impl KeyStore for SqliteStore {
             sep = ", ";
         }
         if let Some(revoked) = update.revoked {
-            let when: Option<DateTime<Utc>> = if revoked { Some(Utc::now()) } else { None };
+            let when: Option<OffsetDateTime> = if revoked {
+                Some(OffsetDateTime::now_utc())
+            } else {
+                None
+            };
             qb.push(sep).push(" revoked_at = ").push_bind(when);
             sep = ", ";
         }
@@ -328,7 +332,7 @@ impl KeyStore for SqliteStore {
 
     async fn revoke_key(&self, id: Uuid) -> Result<(), StoreError> {
         let res = sqlx::query("UPDATE virtual_keys SET revoked_at = ? WHERE id = ?")
-            .bind(Utc::now())
+            .bind(OffsetDateTime::now_utc())
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
@@ -346,7 +350,7 @@ impl KeyStore for SqliteStore {
 impl ModelStore for SqliteStore {
     async fn upsert_model(&self, new: NewModel) -> Result<ModelRow, StoreError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         sqlx::query(
             "INSERT INTO models
                (id, provider, native_model, display_name, context_window, max_output,
@@ -559,7 +563,7 @@ impl LogStore for SqliteStore {
         usage: Option<NewUsage>,
     ) -> Result<Uuid, StoreError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         sqlx::query(
             "INSERT INTO request_logs
                (id, request_id, virtual_key_id, tenant_id, provider, model,
@@ -602,7 +606,7 @@ impl LogStore for SqliteStore {
     async fn list_logs(
         &self,
         key_id: Option<Uuid>,
-        before: Option<DateTime<Utc>>,
+        before: Option<OffsetDateTime>,
         limit: i64,
     ) -> Result<Vec<RequestLog>, StoreError> {
         // QueryBuilder keeps every value bound (never interpolated) while letting filters compose.
@@ -623,8 +627,8 @@ impl LogStore for SqliteStore {
         &self,
         key_id: Option<Uuid>,
         model: Option<&str>,
-        from: Option<DateTime<Utc>>,
-        to: Option<DateTime<Utc>>,
+        from: Option<OffsetDateTime>,
+        to: Option<OffsetDateTime>,
         group_by: Option<GroupBy>,
     ) -> Result<Vec<UsageBucket>, StoreError> {
         // The group expression is chosen from a fixed enum (never user text), so pushing it is safe;
@@ -689,7 +693,7 @@ impl LogStore for SqliteStore {
 impl ProviderKeyStore for SqliteStore {
     async fn create_provider_key(&self, new: NewProviderKey) -> Result<ProviderKeyRow, StoreError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let models = json_str(&new.models);
         let headers = serde_json::to_string(&new.extra_headers).unwrap_or_else(|_| "{}".into());
         sqlx::query(
@@ -763,7 +767,7 @@ impl ProviderKeyStore for SqliteStore {
     ) -> Result<ProviderKeyRow, StoreError> {
         let mut qb =
             sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE provider_keys SET updated_at = ");
-        qb.push_bind(Utc::now());
+        qb.push_bind(OffsetDateTime::now_utc());
         if let Some(name) = &update.name {
             qb.push(", name = ").push_bind(name.clone());
         }
@@ -815,7 +819,7 @@ impl ProviderKeyStore for SqliteStore {
 impl PluginStore for SqliteStore {
     async fn upsert_plugin(&self, new: NewPlugin) -> Result<PluginRow, StoreError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let hooks = json_str(&new.hooks);
         let filter = json_str(&new.model_filter);
         let cfg = serde_json::to_string(&new.config).unwrap_or_else(|_| "{}".into());
@@ -873,7 +877,7 @@ impl PluginStore for SqliteStore {
 
     async fn update_plugin(&self, id: Uuid, update: UpdatePlugin) -> Result<PluginRow, StoreError> {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE plugins SET updated_at = ");
-        qb.push_bind(Utc::now());
+        qb.push_bind(OffsetDateTime::now_utc());
         if let Some(endpoint) = &update.endpoint {
             qb.push(", endpoint = ").push_bind(endpoint.clone());
         }
@@ -928,7 +932,7 @@ impl PluginStore for SqliteStore {
 impl ProviderStore for SqliteStore {
     async fn upsert_provider(&self, new: NewProvider) -> Result<ProviderRow, StoreError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let headers = serde_json::to_string(&new.default_headers).unwrap_or_else(|_| "{}".into());
         sqlx::query(
             "INSERT INTO providers
@@ -984,7 +988,7 @@ impl ProviderStore for SqliteStore {
         update: UpdateProvider,
     ) -> Result<ProviderRow, StoreError> {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE providers SET updated_at = ");
-        qb.push_bind(Utc::now());
+        qb.push_bind(OffsetDateTime::now_utc());
         if let Some(pt) = &update.provider_type {
             qb.push(", provider_type = ").push_bind(pt.clone());
         }

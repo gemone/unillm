@@ -1,8 +1,8 @@
 //! Virtual-key authentication + admin-token authorization (`DESIGN.md` §10.3 step 1, §13.1, §16).
 
 use axum::http::{HeaderMap, Uri};
-use chrono::Utc;
 use subtle::ConstantTimeEq;
+use time::OffsetDateTime;
 use unillm_core::CoreError;
 use unillm_storage::{KeyStore, VirtualKey, hash_secret};
 
@@ -49,7 +49,7 @@ pub async fn authenticate(
     })?;
     let hash = hash_secret(secret, pepper);
     match store.find_by_hash(&hash).await {
-        Ok(Some(key)) if key.is_active(Utc::now()) => Ok(key),
+        Ok(Some(key)) if key.is_active(OffsetDateTime::now_utc()) => Ok(key),
         Ok(Some(_)) => Err(CoreError::Unauthorized {
             message: "key is revoked or expired".into(),
         }),
@@ -97,7 +97,7 @@ pub fn require_admin(token: Option<&str>, admin_token: &Option<String>) -> Resul
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue, Uri};
-    use chrono::Utc;
+    use time::OffsetDateTime;
     use uuid::Uuid;
 
     /// A minimal `VirtualKey` carrying only `scopes` (the field `require_scope` reads).
@@ -113,7 +113,7 @@ mod tests {
             rpm: None,
             tpm: None,
             max_concurrency: None,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             expires_at: None,
             revoked_at: None,
         }

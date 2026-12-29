@@ -14,9 +14,9 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use unillm_plugin::{FailureMode, PluginConfig, PluginHook};
@@ -145,7 +145,8 @@ struct CreateKeyRequest {
     rpm: Option<i32>,
     tpm: Option<i64>,
     max_concurrency: Option<i32>,
-    expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    expires_at: Option<OffsetDateTime>,
 }
 
 /// The secret is returned exactly once at creation (`DESIGN.md` §13.1, §16).
@@ -345,8 +346,10 @@ async fn delete_route(
 struct UsageQuery {
     key_id: Option<Uuid>,
     model: Option<String>,
-    from: Option<DateTime<Utc>>,
-    to: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    from: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    to: Option<OffsetDateTime>,
     group_by: Option<String>,
 }
 
@@ -366,7 +369,8 @@ async fn usage(State(state): State<AppState>, Query(q): Query<UsageQuery>) -> Re
 #[derive(Debug, Deserialize)]
 struct LogsQuery {
     key_id: Option<Uuid>,
-    cursor: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    cursor: Option<OffsetDateTime>,
     #[serde(default = "default_limit")]
     limit: i64,
 }
@@ -906,8 +910,10 @@ struct ProviderKeyView {
     weight: f64,
     extra_headers: HashMap<String, String>,
     enabled: bool,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: OffsetDateTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     health: Option<KeyHealthSnapshot>,
 }

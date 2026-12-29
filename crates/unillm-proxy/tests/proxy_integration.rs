@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -59,7 +59,7 @@ async fn seed_key_with(
     store: &Arc<SqliteStore>,
     scopes: &[&str],
     allowlist: Option<Vec<&str>>,
-    expires_at: Option<chrono::DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
 ) -> String {
     let secret = unillm_storage::generate_secret();
     store
@@ -313,7 +313,7 @@ async fn data_plane_rejects_expired_key() {
         &store,
         &["data"],
         None,
-        Some(Utc::now() - Duration::seconds(5)),
+        Some(OffsetDateTime::now_utc() - Duration::seconds(5)),
     )
     .await;
     let url = start_proxy(HashMap::new(), store, None, default_limits()).await;

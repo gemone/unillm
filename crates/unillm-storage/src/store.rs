@@ -2,7 +2,7 @@
 //! the proxy holds `Arc<dyn _>` for each.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::error::StoreError;
@@ -76,7 +76,7 @@ pub trait LogStore: Send + Sync {
     async fn list_logs(
         &self,
         key_id: Option<Uuid>,
-        before: Option<DateTime<Utc>>,
+        before: Option<OffsetDateTime>,
         limit: i64,
     ) -> Result<Vec<RequestLog>, StoreError>;
 
@@ -86,8 +86,8 @@ pub trait LogStore: Send + Sync {
         &self,
         key_id: Option<Uuid>,
         model: Option<&str>,
-        from: Option<DateTime<Utc>>,
-        to: Option<DateTime<Utc>>,
+        from: Option<OffsetDateTime>,
+        to: Option<OffsetDateTime>,
         group_by: Option<GroupBy>,
     ) -> Result<Vec<UsageBucket>, StoreError>;
 }

@@ -4,10 +4,10 @@
 //! dynamic SQL (filters, partial key update) uses `QueryBuilder`, which numbers placeholders per
 //! backend.
 
-use chrono::{DateTime, Utc};
 use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json as SqlxJson;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::error::StoreError;
@@ -178,7 +178,7 @@ fn plugin_from_row(row: &PgRow) -> Result<PluginRow, StoreError> {
 impl KeyStore for PostgresStore {
     async fn create_key(&self, new: NewVirtualKey) -> Result<VirtualKey, StoreError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let row = sqlx::query(
             "INSERT INTO virtual_keys
                (id, key_hash, key_prefix, tenant_id, scopes, model_allowlist,
@@ -270,7 +270,11 @@ impl KeyStore for PostgresStore {
             sep = ", ";
         }
         if let Some(revoked) = update.revoked {
-            let when: Option<DateTime<Utc>> = if revoked { Some(Utc::now()) } else { None };
+            let when: Option<OffsetDateTime> = if revoked {
+                Some(OffsetDateTime::now_utc())
+            } else {
+                None
+            };
             qb.push(sep).push(" revoked_at = ").push_bind(when);
             sep = ", ";
         }
@@ -292,7 +296,7 @@ impl KeyStore for PostgresStore {
 
     async fn revoke_key(&self, id: Uuid) -> Result<(), StoreError> {
         let res = sqlx::query("UPDATE virtual_keys SET revoked_at = $1 WHERE id = $2")
-            .bind(Utc::now())
+            .bind(OffsetDateTime::now_utc())
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -334,7 +338,7 @@ impl ModelStore for PostgresStore {
         .bind(new.price_out)
         .bind(new.price_cache_read)
         .bind(new.enabled)
-        .bind(Utc::now())
+        .bind(OffsetDateTime::now_utc())
         .fetch_one(&self.pool)
         .await?;
         model_from_row(&row)
@@ -501,7 +505,7 @@ impl LogStore for PostgresStore {
         usage: Option<NewUsage>,
     ) -> Result<Uuid, StoreError> {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         sqlx::query(
             "INSERT INTO request_logs
                (id, request_id, virtual_key_id, tenant_id, provider, model,
@@ -544,7 +548,7 @@ impl LogStore for PostgresStore {
     async fn list_logs(
         &self,
         key_id: Option<Uuid>,
-        before: Option<DateTime<Utc>>,
+        before: Option<OffsetDateTime>,
         limit: i64,
     ) -> Result<Vec<RequestLog>, StoreError> {
         let mut qb =
@@ -564,8 +568,8 @@ impl LogStore for PostgresStore {
         &self,
         key_id: Option<Uuid>,
         model: Option<&str>,
-        from: Option<DateTime<Utc>>,
-        to: Option<DateTime<Utc>>,
+        from: Option<OffsetDateTime>,
+        to: Option<OffsetDateTime>,
         group_by: Option<GroupBy>,
     ) -> Result<Vec<UsageBucket>, StoreError> {
         let group_expr: Option<&'static str> = match group_by {
@@ -627,7 +631,7 @@ impl LogStore for PostgresStore {
 #[async_trait::async_trait]
 impl ProviderKeyStore for PostgresStore {
     async fn create_provider_key(&self, new: NewProviderKey) -> Result<ProviderKeyRow, StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let row = sqlx::query(
             "INSERT INTO provider_keys
                (id, provider, name, api_key, base_url, models, weight, extra_headers, enabled,
@@ -688,7 +692,7 @@ impl ProviderKeyStore for PostgresStore {
     ) -> Result<ProviderKeyRow, StoreError> {
         let mut qb =
             sqlx::QueryBuilder::<sqlx::Postgres>::new("UPDATE provider_keys SET updated_at = ");
-        qb.push_bind(Utc::now());
+        qb.push_bind(OffsetDateTime::now_utc());
         if let Some(name) = &update.name {
             qb.push(", name = ").push_bind(name.clone());
         }
@@ -739,7 +743,7 @@ impl ProviderKeyStore for PostgresStore {
 #[async_trait::async_trait]
 impl PluginStore for PostgresStore {
     async fn upsert_plugin(&self, new: NewPlugin) -> Result<PluginRow, StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let row = sqlx::query(
             "INSERT INTO plugins
                (id, name, endpoint, enabled, priority, timeout_ms, failure_mode, hooks,
@@ -791,7 +795,7 @@ impl PluginStore for PostgresStore {
 
     async fn update_plugin(&self, id: Uuid, update: UpdatePlugin) -> Result<PluginRow, StoreError> {
         let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("UPDATE plugins SET updated_at = ");
-        qb.push_bind(Utc::now());
+        qb.push_bind(OffsetDateTime::now_utc());
         if let Some(endpoint) = &update.endpoint {
             qb.push(", endpoint = ").push_bind(endpoint.clone());
         }
@@ -845,7 +849,7 @@ impl PluginStore for PostgresStore {
 #[async_trait::async_trait]
 impl ProviderStore for PostgresStore {
     async fn upsert_provider(&self, new: NewProvider) -> Result<ProviderRow, StoreError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let row = sqlx::query(
             "INSERT INTO providers
                (id, name, provider_type, base_url, default_headers, timeout_secs, max_retries,
@@ -898,7 +902,7 @@ impl ProviderStore for PostgresStore {
     ) -> Result<ProviderRow, StoreError> {
         let mut qb =
             sqlx::QueryBuilder::<sqlx::Postgres>::new("UPDATE providers SET updated_at = ");
-        qb.push_bind(Utc::now());
+        qb.push_bind(OffsetDateTime::now_utc());
         if let Some(pt) = &update.provider_type {
             qb.push(", provider_type = ").push_bind(pt.clone());
         }

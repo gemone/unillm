@@ -5,9 +5,9 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// A fallback target in a route's chain.
@@ -31,14 +31,17 @@ pub struct VirtualKey {
     pub rpm: Option<i32>,
     pub tpm: Option<i64>,
     pub max_concurrency: Option<i32>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
 }
 
 impl VirtualKey {
     /// Whether this key is currently usable: not revoked and not past expiry (`DESIGN.md` §13.1).
-    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_active(&self, now: OffsetDateTime) -> bool {
         self.revoked_at.is_none() && self.expires_at.is_none_or(|e| e > now)
     }
 }
@@ -56,7 +59,7 @@ pub struct NewVirtualKey {
     pub rpm: Option<i32>,
     pub tpm: Option<i64>,
     pub max_concurrency: Option<i32>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
 }
 
 /// A partial update to a virtual key (`DESIGN.md` §10.6 `PATCH /admin/keys/:id`). Each field is
@@ -76,8 +79,8 @@ pub struct UpdateKey {
     pub tpm: Option<i64>,
     #[serde(default)]
     pub max_concurrency: Option<i32>,
-    #[serde(default)]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub revoked: Option<bool>,
 }
@@ -95,7 +98,8 @@ pub struct ModelRow {
     pub price_out: Option<f64>,
     pub price_cache_read: Option<f64>,
     pub enabled: bool,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Input for upserting a model. The store assigns `id`/`created_at`.
@@ -155,7 +159,8 @@ pub struct RequestLog {
     /// `false` until the exact-hash cache lands (M5).
     pub cached: bool,
     pub latency_ms: Option<i32>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Input for inserting a request log. The store assigns `id`/`created_at`.
@@ -195,8 +200,10 @@ pub struct ProviderRow {
     pub timeout_secs: Option<i32>,
     pub max_retries: i32,
     pub enabled: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Input for upserting a provider row (by unique `name`).
@@ -240,8 +247,10 @@ pub struct ProviderKeyRow {
     pub weight: f64,
     pub extra_headers: HashMap<String, String>,
     pub enabled: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Input for creating a provider key row.
@@ -289,8 +298,10 @@ pub struct PluginRow {
     pub hooks: Vec<String>,
     pub model_filter: Vec<String>,
     pub config: Value,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Input for upserting a plugin row (by `name`).
@@ -387,7 +398,7 @@ mod tests {
     }
 
     /// A `VirtualKey` with only the lifecycle fields populated (what `is_active` reads).
-    fn vk(revoked_at: Option<DateTime<Utc>>, expires_at: Option<DateTime<Utc>>) -> VirtualKey {
+    fn vk(revoked_at: Option<OffsetDateTime>, expires_at: Option<OffsetDateTime>) -> VirtualKey {
         VirtualKey {
             id: Uuid::new_v4(),
             key_hash: "h".into(),
@@ -399,7 +410,7 @@ mod tests {
             rpm: None,
             tpm: None,
             max_concurrency: None,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             expires_at,
             revoked_at,
         }
@@ -407,10 +418,10 @@ mod tests {
 
     #[test]
     fn is_active_revoked_or_expired() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         assert!(vk(None, None).is_active(now)); // fresh key
-        assert!(vk(None, Some(now + chrono::Duration::hours(1))).is_active(now)); // future expiry
+        assert!(vk(None, Some(now + time::Duration::hours(1))).is_active(now)); // future expiry
         assert!(!vk(Some(now), None).is_active(now)); // revoked
-        assert!(!vk(None, Some(now - chrono::Duration::seconds(1))).is_active(now)); // expired
+        assert!(!vk(None, Some(now - time::Duration::seconds(1))).is_active(now)); // expired
     }
 }

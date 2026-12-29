@@ -1,7 +1,7 @@
 //! M4.1 gate: CRUD round-trips on in-proc SQLite (keys, models, routes).
 
-use chrono::Utc;
 use std::collections::HashMap;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use unillm_storage::model::{
@@ -35,7 +35,7 @@ async fn key_create_find_list_revoke() {
         })
         .await
         .unwrap();
-    assert!(k.is_active(Utc::now()));
+    assert!(k.is_active(OffsetDateTime::now_utc()));
 
     let found = store.find_by_hash("h1").await.unwrap().unwrap();
     assert_eq!(found.id, k.id);
@@ -52,7 +52,7 @@ async fn key_create_find_list_revoke() {
 
     store.revoke_key(k.id).await.unwrap();
     let revoked = store.find_by_hash("h1").await.unwrap().unwrap();
-    assert!(!revoked.is_active(Utc::now()));
+    assert!(!revoked.is_active(OffsetDateTime::now_utc()));
     assert!(revoked.revoked_at.is_some());
 
     assert!(matches!(

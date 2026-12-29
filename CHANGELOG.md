@@ -7,6 +7,26 @@ All notable changes to this project are documented here. The format is based on
 The full design contract lives in [`DESIGN.md`](./DESIGN.md); this file records what each
 release actually shipped.
 
+## [0.2.1] — 2026-12-29
+
+Patch release fixing PostgreSQL usage aggregation decoding and updating dependencies to resolve
+all reported security advisories.
+
+### Fixed
+
+- **PostgreSQL `usage_summary` decoding** — explicitly cast `SUM(u.*_tokens)` to `::BIGINT` and
+  `SUM(u.cost_usd)` to `::DOUBLE PRECISION` in `crates/unillm-storage/src/postgres.rs` so `sqlx`
+  decodes `i64`/`f64` cleanly instead of failing on `NUMERIC`.
+- **Dependency security updates** — aligned `workspace.package.rust-version` to `1.94` (matching
+  `sqlx 0.9.1`) and updated `Cargo.lock` (`rustls 0.23.49`, `rustls-webpki 0.103.17`,
+  `libsqlite3-sys 0.40.0`, `ctutils 0.4.9`, `tonic 0.14.11`, `tokio 1.55.1`, `serde_json 1.0.157`,
+  `url 2.5.9`, `webpki-roots 1.0.12`, etc.), clearing all 21 `cargo audit` vulnerabilities and all
+  3 GitHub Dependabot alerts.
+- **Migrated `chrono` → `time`** — replaced the unmaintained `chrono` crate with
+  `time::OffsetDateTime` (`rfc3339` serde + `sqlx`'s `time` feature) across `unillm-storage` and
+  `unillm-proxy`, removing `.cargo/audit.toml` so `cargo audit --deny warnings` passes with zero
+  ignores.
+
 ## [0.2.0] — 2026-12-29
 
 Adds first-class multi-key provider pools, a Protobuf/gRPC plugin runtime, an embedded Web UI,
@@ -113,5 +133,6 @@ Responses dialect (`DESIGN.md` §5.3/§6.5), semantic cache (§7.4), OpenRouter 
 fan-out (§2.6), `n>1` (§4.6), embeddings/reranking, WebSocket/gRPC. Redis-backed rate-limit
 and cache primaries (in-memory now, trait-pluggable).
 
+[0.2.1]: https://github.com/gemone/unillm/releases/tag/v0.2.1
 [0.2.0]: https://github.com/gemone/unillm/releases/tag/v0.2.0
 [0.1.0]: https://github.com/gemone/unillm/releases/tag/v0.1.0
