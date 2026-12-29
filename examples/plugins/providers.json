@@ -1,0 +1,31 @@
+{
+  "openai": {
+    "provider_type": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "max_retries": 2,
+    "enabled": true,
+    "keys": [
+      {
+        "name": "openai-primary",
+        "api_key": "env.OPENAI_API_KEY_1",
+        "models": ["*"],
+        "weight": 0.7,
+        "enabled": true
+      },
+      {
+        "name": "openai-secondary",
+        "api_key": "env.OPENAI_API_KEY_2",
+        "models": ["gpt-*"],
+        "weight": 0.3,
+        "enabled": true
+      },
+      {
+        "name": "openai-backup",
+        "api_key": "env.OPENAI_API_KEY_BACKUP",
+        "models": ["*"],
+        "weight": 0.0,
+        "enabled": true
+      }
+    ]
+  }
+}

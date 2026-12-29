@@ -13,10 +13,13 @@ use uuid::Uuid;
 use crate::error::StoreError;
 use crate::migrate::run_sqlite;
 use crate::model::{
-    GroupBy, ModelRow, NewModel, NewRequestLog, NewRoute, NewUsage, NewVirtualKey, RequestLog,
-    RouteRow, UpdateKey, UsageBucket, VirtualKey,
+    GroupBy, ModelRow, NewModel, NewPlugin, NewProvider, NewProviderKey, NewRequestLog, NewRoute,
+    NewUsage, NewVirtualKey, PluginRow, ProviderKeyRow, ProviderRow, RequestLog, RouteRow,
+    UpdateKey, UpdatePlugin, UpdateProvider, UpdateProviderKey, UsageBucket, VirtualKey,
 };
-use crate::store::{KeyStore, LogStore, ModelStore, RouteStore};
+use crate::store::{
+    KeyStore, LogStore, ModelStore, PluginStore, ProviderKeyStore, ProviderStore, RouteStore,
+};
 
 /// A SQLite-backed store holding a connection pool.
 #[derive(Clone)]
@@ -138,6 +141,54 @@ fn route_from_row(row: &SqliteRow) -> Result<RouteRow, StoreError> {
         fallback: json_col(row, "fallback")?,
         priority: row.try_get("priority")?,
         enabled: row.try_get("enabled")?,
+    })
+}
+
+fn provider_from_row(row: &SqliteRow) -> Result<ProviderRow, StoreError> {
+    Ok(ProviderRow {
+        id: uuid_col(row, "id")?,
+        name: row.try_get("name")?,
+        provider_type: row.try_get("provider_type")?,
+        base_url: row.try_get("base_url")?,
+        default_headers: json_col(row, "default_headers")?,
+        timeout_secs: row.try_get("timeout_secs")?,
+        max_retries: row.try_get("max_retries")?,
+        enabled: row.try_get("enabled")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn provider_key_from_row(row: &SqliteRow) -> Result<ProviderKeyRow, StoreError> {
+    Ok(ProviderKeyRow {
+        id: uuid_col(row, "id")?,
+        provider: row.try_get("provider")?,
+        name: row.try_get("name")?,
+        api_key: row.try_get("api_key")?,
+        base_url: row.try_get("base_url")?,
+        models: json_col(row, "models")?,
+        weight: row.try_get("weight")?,
+        extra_headers: json_col(row, "extra_headers")?,
+        enabled: row.try_get("enabled")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn plugin_from_row(row: &SqliteRow) -> Result<PluginRow, StoreError> {
+    Ok(PluginRow {
+        id: uuid_col(row, "id")?,
+        name: row.try_get("name")?,
+        endpoint: row.try_get("endpoint")?,
+        enabled: row.try_get("enabled")?,
+        priority: row.try_get("priority")?,
+        timeout_ms: row.try_get("timeout_ms")?,
+        failure_mode: row.try_get("failure_mode")?,
+        hooks: json_col(row, "hooks")?,
+        model_filter: json_col(row, "model_filter")?,
+        config: json_col(row, "config")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
     })
 }
 
@@ -629,6 +680,354 @@ impl LogStore for SqliteStore {
                 })
             })
             .collect()
+    }
+}
+
+// --- ProviderKeyStore ---------------------------------------------------------
+
+#[async_trait]
+impl ProviderKeyStore for SqliteStore {
+    async fn create_provider_key(&self, new: NewProviderKey) -> Result<ProviderKeyRow, StoreError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let models = json_str(&new.models);
+        let headers = serde_json::to_string(&new.extra_headers).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "INSERT INTO provider_keys
+               (id, provider, name, api_key, base_url, models, weight, extra_headers, enabled,
+                created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(&new.provider)
+        .bind(&new.name)
+        .bind(&new.api_key)
+        .bind(&new.base_url)
+        .bind(&models)
+        .bind(new.weight)
+        .bind(&headers)
+        .bind(new.enabled)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(ProviderKeyRow {
+            id,
+            provider: new.provider,
+            name: new.name,
+            api_key: new.api_key,
+            base_url: new.base_url,
+            models: new.models,
+            weight: new.weight,
+            extra_headers: new.extra_headers,
+            enabled: new.enabled,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    async fn get_provider_key(&self, id: Uuid) -> Result<Option<ProviderKeyRow>, StoreError> {
+        let row = sqlx::query("SELECT * FROM provider_keys WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(provider_key_from_row).transpose()
+    }
+
+    async fn list_provider_keys(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<Vec<ProviderKeyRow>, StoreError> {
+        let rows = match provider {
+            Some(p) => {
+                sqlx::query(
+                    "SELECT * FROM provider_keys WHERE provider = ? ORDER BY created_at, name",
+                )
+                .bind(p)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query("SELECT * FROM provider_keys ORDER BY provider, created_at, name")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
+        rows.iter().map(provider_key_from_row).collect()
+    }
+
+    async fn update_provider_key(
+        &self,
+        id: Uuid,
+        update: UpdateProviderKey,
+    ) -> Result<ProviderKeyRow, StoreError> {
+        let mut qb =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE provider_keys SET updated_at = ");
+        qb.push_bind(Utc::now());
+        if let Some(name) = &update.name {
+            qb.push(", name = ").push_bind(name.clone());
+        }
+        if let Some(api_key) = &update.api_key {
+            qb.push(", api_key = ").push_bind(api_key.clone());
+        }
+        if let Some(base_url) = &update.base_url {
+            qb.push(", base_url = ").push_bind(base_url.clone());
+        }
+        if let Some(models) = &update.models {
+            qb.push(", models = ").push_bind(json_str(models));
+        }
+        if let Some(weight) = update.weight {
+            qb.push(", weight = ").push_bind(weight);
+        }
+        if let Some(headers) = &update.extra_headers {
+            let s = serde_json::to_string(headers).unwrap_or_else(|_| "{}".into());
+            qb.push(", extra_headers = ").push_bind(s);
+        }
+        if let Some(enabled) = update.enabled {
+            qb.push(", enabled = ").push_bind(enabled);
+        }
+        qb.push(" WHERE id = ").push_bind(id.to_string());
+        let res = qb.build().execute(&self.pool).await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("provider_key {id}")));
+        }
+        self.get_provider_key(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("provider_key {id}")))
+    }
+
+    async fn delete_provider_key(&self, id: Uuid) -> Result<(), StoreError> {
+        let res = sqlx::query("DELETE FROM provider_keys WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            Err(StoreError::NotFound(format!("provider_key {id}")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// --- PluginStore --------------------------------------------------------------
+
+#[async_trait]
+impl PluginStore for SqliteStore {
+    async fn upsert_plugin(&self, new: NewPlugin) -> Result<PluginRow, StoreError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let hooks = json_str(&new.hooks);
+        let filter = json_str(&new.model_filter);
+        let cfg = serde_json::to_string(&new.config).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "INSERT INTO plugins
+               (id, name, endpoint, enabled, priority, timeout_ms, failure_mode, hooks,
+                model_filter, config, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET
+               endpoint     = excluded.endpoint,
+               enabled      = excluded.enabled,
+               priority     = excluded.priority,
+               timeout_ms   = excluded.timeout_ms,
+               failure_mode = excluded.failure_mode,
+               hooks        = excluded.hooks,
+               model_filter = excluded.model_filter,
+               config       = excluded.config,
+               updated_at   = excluded.updated_at",
+        )
+        .bind(id.to_string())
+        .bind(&new.name)
+        .bind(&new.endpoint)
+        .bind(new.enabled)
+        .bind(new.priority)
+        .bind(new.timeout_ms)
+        .bind(&new.failure_mode)
+        .bind(&hooks)
+        .bind(&filter)
+        .bind(&cfg)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query("SELECT * FROM plugins WHERE name = ?")
+            .bind(&new.name)
+            .fetch_one(&self.pool)
+            .await?;
+        plugin_from_row(&row)
+    }
+
+    async fn get_plugin(&self, id: Uuid) -> Result<Option<PluginRow>, StoreError> {
+        let row = sqlx::query("SELECT * FROM plugins WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(plugin_from_row).transpose()
+    }
+
+    async fn list_plugins(&self) -> Result<Vec<PluginRow>, StoreError> {
+        let rows = sqlx::query("SELECT * FROM plugins ORDER BY priority, name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(plugin_from_row).collect()
+    }
+
+    async fn update_plugin(&self, id: Uuid, update: UpdatePlugin) -> Result<PluginRow, StoreError> {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE plugins SET updated_at = ");
+        qb.push_bind(Utc::now());
+        if let Some(endpoint) = &update.endpoint {
+            qb.push(", endpoint = ").push_bind(endpoint.clone());
+        }
+        if let Some(enabled) = update.enabled {
+            qb.push(", enabled = ").push_bind(enabled);
+        }
+        if let Some(priority) = update.priority {
+            qb.push(", priority = ").push_bind(priority);
+        }
+        if let Some(timeout_ms) = update.timeout_ms {
+            qb.push(", timeout_ms = ").push_bind(timeout_ms);
+        }
+        if let Some(failure_mode) = &update.failure_mode {
+            qb.push(", failure_mode = ").push_bind(failure_mode.clone());
+        }
+        if let Some(hooks) = &update.hooks {
+            qb.push(", hooks = ").push_bind(json_str(hooks));
+        }
+        if let Some(filter) = &update.model_filter {
+            qb.push(", model_filter = ").push_bind(json_str(filter));
+        }
+        if let Some(cfg) = &update.config {
+            let s = serde_json::to_string(cfg).unwrap_or_else(|_| "{}".into());
+            qb.push(", config = ").push_bind(s);
+        }
+        qb.push(" WHERE id = ").push_bind(id.to_string());
+        let res = qb.build().execute(&self.pool).await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("plugin {id}")));
+        }
+        self.get_plugin(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("plugin {id}")))
+    }
+
+    async fn delete_plugin(&self, id: Uuid) -> Result<(), StoreError> {
+        let res = sqlx::query("DELETE FROM plugins WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            Err(StoreError::NotFound(format!("plugin {id}")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// --- ProviderStore ------------------------------------------------------------
+
+#[async_trait]
+impl ProviderStore for SqliteStore {
+    async fn upsert_provider(&self, new: NewProvider) -> Result<ProviderRow, StoreError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let headers = serde_json::to_string(&new.default_headers).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "INSERT INTO providers
+               (id, name, provider_type, base_url, default_headers, timeout_secs, max_retries,
+                enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET
+               provider_type   = excluded.provider_type,
+               base_url        = excluded.base_url,
+               default_headers = excluded.default_headers,
+               timeout_secs    = excluded.timeout_secs,
+               max_retries     = excluded.max_retries,
+               enabled         = excluded.enabled,
+               updated_at      = excluded.updated_at",
+        )
+        .bind(id.to_string())
+        .bind(&new.name)
+        .bind(&new.provider_type)
+        .bind(&new.base_url)
+        .bind(&headers)
+        .bind(new.timeout_secs)
+        .bind(new.max_retries)
+        .bind(new.enabled)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query("SELECT * FROM providers WHERE name = ?")
+            .bind(&new.name)
+            .fetch_one(&self.pool)
+            .await?;
+        provider_from_row(&row)
+    }
+
+    async fn get_provider(&self, name: &str) -> Result<Option<ProviderRow>, StoreError> {
+        let row = sqlx::query("SELECT * FROM providers WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(provider_from_row).transpose()
+    }
+
+    async fn list_providers(&self) -> Result<Vec<ProviderRow>, StoreError> {
+        let rows = sqlx::query("SELECT * FROM providers ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(provider_from_row).collect()
+    }
+
+    async fn update_provider(
+        &self,
+        name: &str,
+        update: UpdateProvider,
+    ) -> Result<ProviderRow, StoreError> {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("UPDATE providers SET updated_at = ");
+        qb.push_bind(Utc::now());
+        if let Some(pt) = &update.provider_type {
+            qb.push(", provider_type = ").push_bind(pt.clone());
+        }
+        if let Some(url) = &update.base_url {
+            qb.push(", base_url = ").push_bind(url.clone());
+        }
+        if let Some(headers) = &update.default_headers {
+            let s = serde_json::to_string(headers).unwrap_or_else(|_| "{}".into());
+            qb.push(", default_headers = ").push_bind(s);
+        }
+        if let Some(t) = update.timeout_secs {
+            qb.push(", timeout_secs = ").push_bind(t);
+        }
+        if let Some(r) = update.max_retries {
+            qb.push(", max_retries = ").push_bind(r);
+        }
+        if let Some(enabled) = update.enabled {
+            qb.push(", enabled = ").push_bind(enabled);
+        }
+        qb.push(" WHERE name = ").push_bind(name);
+        let res = qb.build().execute(&self.pool).await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("provider {name}")));
+        }
+        self.get_provider(name)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("provider {name}")))
+    }
+
+    async fn delete_provider(&self, name: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM provider_keys WHERE provider = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        let res = sqlx::query("DELETE FROM providers WHERE name = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            Err(StoreError::NotFound(format!("provider {name}")))
+        } else {
+            Ok(())
+        }
     }
 }
 

@@ -17,8 +17,9 @@ One shared Rust core does all the normalization, so nothing is translated twice.
 | Crate | Role |
 |---|---|
 | `unillm-core` | Canonical IR, provider adapters, SSE codec, cache logic — the shared brain |
+| `unillm-plugin` | Protobuf/gRPC plugin SDK & runtime (`unillm.plugin.v1`, `agentgateway`-inspired) |
 | `unillm-python` | PyO3 + anyio Python SDK (`pip install unillm`) |
-| `unillm-proxy` | `axum` universal translator gateway: storage, keys, rate-limit, logging, cache, admin |
+| `unillm-proxy` | `axum` universal translator gateway: multi-key pools, plugins, storage, keys, rate-limit, cache, admin |
 | `unillm-storage` | Storage traits + `sqlx` (SQLite + PostgreSQL) + in-memory rate-limiter/cache |
 
 ## Quickstart — proxy
@@ -57,11 +58,20 @@ Operational endpoints (no auth unless noted):
 
 | Endpoint | Purpose |
 |---|---|
+| `GET /` · `GET /ui` | Embedded Web UI (`unillm Console`: overview, playground, key pools, plugins, routes, logs). |
 | `GET /health` | Liveness (always 200). |
 | `GET /ready` | Readiness (200 once ≥1 upstream is configured). |
 | `GET /metrics` | Prometheus text exposition. |
 | `GET /openapi.json` · `GET /docs` | OpenAPI 3.0 doc + Scalar UI (admin surface). |
-| `/admin/*` | Keys/models/routes/usage/logs/cache CRUD — **admin bearer token required**. |
+| `/admin/*` | Keys/provider-keys/plugins/models/routes/usage/logs/cache CRUD — **admin bearer token required**. |
+
+### Example Proto/gRPC Plugin
+
+See [`examples/plugins/README.md`](./examples/plugins/README.md) and run the full example plugin:
+
+```bash
+cargo run -p unillm-plugin --example unillm_example_plugin
+```
 
 ### Caching & limits
 

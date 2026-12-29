@@ -15,7 +15,7 @@ use unillm_core::Usage;
 use unillm_storage::{LogStore, ModelStore, NewRequestLog, NewUsage};
 
 use crate::inbound::Format;
-use crate::metrics::{CacheOutcome, Metrics};
+use crate::metrics::{CacheOutcome, Metrics, RequestObservation};
 
 /// What the data plane knows about a request once it has authenticated, rate-limited, and resolved
 /// a route — enough to write a request log without ever touching the body. `started` carries the
@@ -26,7 +26,9 @@ pub struct LogContext {
     pub virtual_key_id: Uuid,
     pub tenant_id: Uuid,
     pub provider: String,
+    pub metrics_provider: String,
     pub model: String,
+    pub key_prefix: Option<String>,
     pub inbound_format: String,
     pub outbound_format: String,
     pub started: Instant,
@@ -48,16 +50,32 @@ impl LogContext {
         outbound: Format,
         started: Instant,
     ) -> Self {
+        let provider = provider.into();
+        let metrics_provider = provider.clone();
         Self {
             request_id,
             virtual_key_id,
             tenant_id,
-            provider: provider.into(),
+            provider,
+            metrics_provider,
             model: model.into(),
+            key_prefix: None,
             inbound_format: inbound.wire_name().to_string(),
             outbound_format: outbound.wire_name().to_string(),
             started,
         }
+    }
+
+    /// Attach the bounded virtual-key prefix for optional metrics labeling.
+    pub fn with_key_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.key_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Override the provider name reported to Prometheus metrics (e.g. custom named provider).
+    pub fn with_metrics_provider(mut self, provider: impl Into<String>) -> Self {
+        self.metrics_provider = provider.into();
+        self
     }
 
     /// Build the storage record for this request at `status`, with measured latency. `cached` is
@@ -144,6 +162,7 @@ pub struct StreamLogger {
     metrics: Arc<Metrics>,
     ctx: LogContext,
     usage: Option<NewUsage>,
+    first_token_at: Option<Instant>,
 }
 
 impl StreamLogger {
@@ -159,27 +178,55 @@ impl StreamLogger {
             metrics,
             ctx,
             usage: None,
+            first_token_at: None,
         }
     }
 
-    /// Record usage from a `Completed` event if one flows.
+    /// Record TTFT on the first non-empty delta and capture usage from a `Completed` event.
     pub fn observe(&mut self, ev: &unillm_core::stream::StreamEvent) {
-        if let unillm_core::stream::StreamEvent::Completed { response } = ev {
-            self.usage = Some(usage_from(&response.usage));
+        use unillm_core::stream::StreamEvent;
+        match ev {
+            StreamEvent::TextDelta { text } | StreamEvent::ReasoningDelta { text }
+                if self.first_token_at.is_none() && !text.is_empty() =>
+            {
+                self.first_token_at = Some(Instant::now());
+            }
+            StreamEvent::ToolCallDelta {
+                arguments_delta, ..
+            } if self.first_token_at.is_none() && !arguments_delta.is_empty() => {
+                self.first_token_at = Some(Instant::now());
+            }
+            StreamEvent::Completed { response } => {
+                self.usage = Some(usage_from(&response.usage));
+            }
+            _ => {}
         }
     }
 
     /// Fire-and-forget the accumulated log + metrics (called at stream completion).
     pub fn finish(self) {
-        let latency = self.ctx.started.elapsed();
-        self.metrics.record(
-            &self.ctx.provider,
-            &self.ctx.model,
-            200,
-            CacheOutcome::None,
+        let now = Instant::now();
+        let latency = now.saturating_duration_since(self.ctx.started);
+        let ttft = self
+            .first_token_at
+            .map(|t| t.saturating_duration_since(self.ctx.started));
+        let decode_duration = self
+            .first_token_at
+            .map(|t| now.saturating_duration_since(t))
+            .filter(|d| !d.is_zero())
+            .or(Some(latency));
+        self.metrics.record_observation(RequestObservation {
+            provider: &self.ctx.metrics_provider,
+            model: &self.ctx.model,
+            status: 200,
+            cache: CacheOutcome::None,
+            stream: true,
             latency,
-            self.usage.as_ref(),
-        );
+            ttft,
+            decode_duration,
+            usage: self.usage.as_ref(),
+            key_prefix: self.ctx.key_prefix.as_deref(),
+        });
         spawn_log(
             self.logs,
             self.models,

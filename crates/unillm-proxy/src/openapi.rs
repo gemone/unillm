@@ -49,6 +49,8 @@ pub fn openapi_spec() -> Value {
             { "name": "keys", "description": "Virtual-key management (§13.1)" },
             { "name": "models", "description": "Model catalog (§13.2)" },
             { "name": "routes", "description": "Routing rules (§13.3)" },
+            { "name": "provider_keys", "description": "Multi-key provider pools (Bifrost-inspired)" },
+            { "name": "plugins", "description": "Protobuf/gRPC plugins (agentgateway-inspired)" },
             { "name": "usage", "description": "Usage analytics (§13.5)" },
             { "name": "logs", "description": "Request logs (§13.5)" },
             { "name": "cache", "description": "Response cache (§7.4)" },
@@ -81,6 +83,42 @@ pub fn openapi_spec() -> Value {
             "/admin/routes/{alias}": {
                 "delete": op("Delete route", "Remove a route by alias (and optional tenant).", "routes", None)
             },
+            "/admin/providers": {
+                "post": op("Upsert provider", "Create or update a first-class Provider (with optional initial nested keys).", "provider_keys", None),
+                "get": op("List providers", "List all Providers with their nested masked keys and circuit-breaker health.", "provider_keys", None)
+            },
+            "/admin/providers/{name}": {
+                "get": op("Get provider", "Fetch one Provider with nested masked keys.", "provider_keys", None),
+                "patch": op("Update provider", "Update Provider base_url, headers, retries, timeout, or enabled state (rebuilds child clients).", "provider_keys", None),
+                "delete": op("Delete provider", "Delete a Provider and all keys nested under it.", "provider_keys", None)
+            },
+            "/admin/providers/{name}/keys": {
+                "post": op("Add key to provider", "Add a weighted API key inheriting the parent Provider's base_url and headers.", "provider_keys", None)
+            },
+            "/admin/provider-keys": {
+                "post": op("Create provider key", "Add a weighted upstream API key to a provider pool (secret masked in response).", "provider_keys",
+                    Some(json!({ "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateProviderKeyRequest" } } } }))),
+                "get": op("List provider keys", "List DB keys (masked) joined with runtime circuit-breaker health.", "provider_keys", None)
+            },
+            "/admin/provider-keys/{id}": {
+                "patch": op("Update provider key", "Partial update of a provider key (weight/enabled/models/etc.) with hot-reload.", "provider_keys", None),
+                "delete": op("Delete provider key", "Remove a provider key from DB and pool.", "provider_keys", None)
+            },
+            "/admin/provider-keys/{id}/reset-health": {
+                "post": op("Reset key health", "Reset circuit breaker and cooldown state for a provider key.", "provider_keys", None)
+            },
+            "/admin/plugins": {
+                "post": op("Upsert plugin", "Register or update a proto/gRPC plugin with hot-reload.", "plugins",
+                    Some(json!({ "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpsertPluginRequest" } } } }))),
+                "get": op("List plugins", "List registered proto/gRPC plugins.", "plugins", None)
+            },
+            "/admin/plugins/runtime": {
+                "get": op("List runtime plugins", "List all live plugins loaded in memory (DB + env/file) in execution order.", "plugins", None)
+            },
+            "/admin/plugins/{id}": {
+                "patch": op("Update plugin", "Partial update of a plugin with hot-reload.", "plugins", None),
+                "delete": op("Delete plugin", "Delete a plugin from DB and runtime manager.", "plugins", None)
+            },
             "/admin/usage": {
                 "get": op("Usage summary", "Aggregated usage/cost, optionally filtered and grouped.", "usage", None)
             },
@@ -91,9 +129,17 @@ pub fn openapi_spec() -> Value {
                 "post": op("Invalidate cache", "Flush cached responses by scope/key_hash (both empty = all).", "cache",
                     Some(json!({ "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/InvalidateRequest" } } } })))
             },
+            "/admin/metrics/config": {
+                "get": op("Get metrics config", "Read active Prometheus metrics configuration (prefix, toggles, window, buckets, key label).", "system", None),
+                "patch": op("Update metrics config", "Hot-update Prometheus metrics configuration at runtime.", "system", None)
+            },
+            "/admin/metrics/summary": {
+                "get": op("Metrics summary", "Structured per-model token rates, generation TPS, TTFT, and call volume snapshot.", "system", None)
+            },
             "/health": { "get": op("Liveness", "Always 200 if the process is up.", "system", None) },
             "/ready":  { "get": op("Readiness", "200 if at least one upstream provider is configured.", "system", None) },
-            "/metrics": { "get": op("Prometheus metrics", "Prometheus text exposition (§17).", "system", None) }
+            "/metrics": { "get": op("Prometheus metrics", "Prometheus text exposition (§17).", "system", None) },
+            "/ui": { "get": { "tags": ["system"], "summary": "Web UI", "description": "Embedded unillm Console control plane.", "responses": { "200": { "description": "HTML control plane" } } } }
         },
         "components": {
             "securitySchemes": {
@@ -196,6 +242,35 @@ pub fn openapi_spec() -> Value {
                     "type": "object",
                     "properties": { "invalidated": { "type": "integer", "format": "int64" } },
                     "required": ["invalidated"]
+                },
+                "CreateProviderKeyRequest": {
+                    "type": "object",
+                    "required": ["provider", "name", "api_key"],
+                    "properties": {
+                        "provider": { "type": "string" },
+                        "name": { "type": "string" },
+                        "api_key": { "type": "string" },
+                        "base_url": { "type": "string" },
+                        "models": { "type": "array", "items": { "type": "string" } },
+                        "weight": { "type": "number", "format": "double", "default": 1.0 },
+                        "extra_headers": { "type": "object" },
+                        "enabled": { "type": "boolean", "default": true }
+                    }
+                },
+                "UpsertPluginRequest": {
+                    "type": "object",
+                    "required": ["name", "endpoint"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "endpoint": { "type": "string" },
+                        "enabled": { "type": "boolean", "default": true },
+                        "priority": { "type": "integer", "format": "int32", "default": 0 },
+                        "timeout_ms": { "type": "integer", "format": "int64", "default": 5000 },
+                        "failure_mode": { "type": "string", "enum": ["fail_open", "fail_closed"], "default": "fail_open" },
+                        "hooks": { "type": "array", "items": { "type": "string" } },
+                        "model_filter": { "type": "array", "items": { "type": "string" } },
+                        "config": { "type": "object" }
+                    }
                 }
             }
         }
@@ -239,6 +314,8 @@ mod tests {
             "/admin/usage",
             "/admin/logs",
             "/admin/cache/invalidate",
+            "/admin/metrics/config",
+            "/admin/metrics/summary",
             "/health",
             "/ready",
             "/metrics",

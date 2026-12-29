@@ -10,11 +10,14 @@
 
 #![cfg(feature = "postgres")]
 
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use unillm_storage::{
-    GroupBy, KeyStore, LogStore, ModelStore, NewModel, NewRequestLog, NewRoute, NewUsage,
-    NewVirtualKey, PostgresStore, RouteStore, StoreError, UpdateKey,
+    GroupBy, KeyStore, LogStore, ModelStore, NewModel, NewPlugin, NewProvider, NewProviderKey,
+    NewRequestLog, NewRoute, NewUsage, NewVirtualKey, PluginStore, PostgresStore, ProviderKeyStore,
+    ProviderStore, RouteStore, StoreError, UpdateKey, UpdatePlugin, UpdateProvider,
+    UpdateProviderKey,
 };
 
 /// Connect to the PG instance at `UNILLM_PG_TEST_URL`, or `None` to skip.
@@ -154,4 +157,86 @@ async fn pg_full_round_trip() {
         .await
         .unwrap();
     assert!(by_model.iter().any(|b| b.key.as_deref() == Some("gpt-4o")));
+
+    // --- provider_keys ---
+    let pk = store
+        .create_provider_key(NewProviderKey {
+            provider: "openai".into(),
+            name: format!("pg-key-{}", Uuid::new_v4()),
+            api_key: "sk-pg-secret".into(),
+            base_url: None,
+            models: vec!["*".into()],
+            weight: 1.0,
+            extra_headers: HashMap::new(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let pk_u = store
+        .update_provider_key(
+            pk.id,
+            UpdateProviderKey {
+                weight: Some(0.5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!((pk_u.weight - 0.5).abs() < f64::EPSILON);
+    store.delete_provider_key(pk.id).await.unwrap();
+
+    // --- plugins ---
+    let pl = store
+        .upsert_plugin(NewPlugin {
+            name: format!("pg-plugin-{}", Uuid::new_v4()),
+            endpoint: "http://127.0.0.1:50051".into(),
+            enabled: true,
+            priority: 10,
+            timeout_ms: 5000,
+            failure_mode: "fail_open".into(),
+            hooks: vec!["on_request".into()],
+            model_filter: vec![],
+            config: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+    let pl_u = store
+        .update_plugin(
+            pl.id,
+            UpdatePlugin {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!pl_u.enabled);
+    store.delete_plugin(pl.id).await.unwrap();
+
+    // --- providers ---
+    let pname = format!("pg-prov-{}", Uuid::new_v4());
+    store
+        .upsert_provider(NewProvider {
+            name: pname.clone(),
+            provider_type: "openai".into(),
+            base_url: "https://example.com/v1".into(),
+            default_headers: HashMap::new(),
+            timeout_secs: Some(30),
+            max_retries: 2,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let pu = store
+        .update_provider(
+            &pname,
+            UpdateProvider {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!pu.enabled);
+    store.delete_provider(&pname).await.unwrap();
 }

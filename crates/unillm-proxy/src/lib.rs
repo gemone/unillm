@@ -12,10 +12,16 @@ pub mod metrics;
 pub mod middleware;
 pub mod openapi;
 pub mod outbound;
+pub mod provider_pool;
 pub mod route;
 pub mod server;
+pub mod ui;
 
 pub use inbound::{Format, detect_format, parse_request};
 pub use outbound::build_response;
-pub use route::{RouteTarget, row_to_chain};
+pub use provider_pool::{
+    CooldownConfig, KeyHealthSnapshot, ProviderKeySpec, ProviderRegistry, ProviderSnapshot,
+    ProviderSpec,
+};
+pub use route::{RouteTarget, row_to_chain, row_to_chain_with_registry};
 pub use server::{AppState, build_app};

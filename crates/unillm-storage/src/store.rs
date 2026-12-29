@@ -7,8 +7,9 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 use crate::model::{
-    GroupBy, ModelRow, NewModel, NewRequestLog, NewRoute, NewUsage, NewVirtualKey, RequestLog,
-    RouteRow, UpdateKey, UsageBucket, VirtualKey,
+    GroupBy, ModelRow, NewModel, NewPlugin, NewProvider, NewProviderKey, NewRequestLog, NewRoute,
+    NewUsage, NewVirtualKey, PluginRow, ProviderKeyRow, ProviderRow, RequestLog, RouteRow,
+    UpdateKey, UpdatePlugin, UpdateProvider, UpdateProviderKey, UsageBucket, VirtualKey,
 };
 
 /// Persistence for virtual keys (`virtual_keys`).
@@ -89,4 +90,46 @@ pub trait LogStore: Send + Sync {
         to: Option<DateTime<Utc>>,
         group_by: Option<GroupBy>,
     ) -> Result<Vec<UsageBucket>, StoreError>;
+}
+
+/// Persistence for first-class upstream providers (`providers`).
+#[async_trait]
+pub trait ProviderStore: Send + Sync {
+    async fn upsert_provider(&self, new: NewProvider) -> Result<ProviderRow, StoreError>;
+    async fn get_provider(&self, name: &str) -> Result<Option<ProviderRow>, StoreError>;
+    async fn list_providers(&self) -> Result<Vec<ProviderRow>, StoreError>;
+    async fn update_provider(
+        &self,
+        name: &str,
+        update: UpdateProvider,
+    ) -> Result<ProviderRow, StoreError>;
+    /// Delete a provider and all `provider_keys` attached to it.
+    async fn delete_provider(&self, name: &str) -> Result<(), StoreError>;
+}
+
+/// Persistence for weighted upstream provider API keys (`provider_keys`).
+#[async_trait]
+pub trait ProviderKeyStore: Send + Sync {
+    async fn create_provider_key(&self, new: NewProviderKey) -> Result<ProviderKeyRow, StoreError>;
+    async fn get_provider_key(&self, id: Uuid) -> Result<Option<ProviderKeyRow>, StoreError>;
+    async fn list_provider_keys(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<Vec<ProviderKeyRow>, StoreError>;
+    async fn update_provider_key(
+        &self,
+        id: Uuid,
+        update: UpdateProviderKey,
+    ) -> Result<ProviderKeyRow, StoreError>;
+    async fn delete_provider_key(&self, id: Uuid) -> Result<(), StoreError>;
+}
+
+/// Persistence for registered gRPC/proto plugins (`plugins`).
+#[async_trait]
+pub trait PluginStore: Send + Sync {
+    async fn upsert_plugin(&self, new: NewPlugin) -> Result<PluginRow, StoreError>;
+    async fn get_plugin(&self, id: Uuid) -> Result<Option<PluginRow>, StoreError>;
+    async fn list_plugins(&self) -> Result<Vec<PluginRow>, StoreError>;
+    async fn update_plugin(&self, id: Uuid, update: UpdatePlugin) -> Result<PluginRow, StoreError>;
+    async fn delete_plugin(&self, id: Uuid) -> Result<(), StoreError>;
 }

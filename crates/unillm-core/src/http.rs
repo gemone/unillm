@@ -4,6 +4,9 @@
 //! non-streaming round trip (build → POST → parse) with retry; `stream` returns a boxed stream of
 //! canonical events by piping the upstream byte stream through the SSE codec and the dialect decoder.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use futures::stream::{BoxStream, StreamExt};
 use serde_json::Value;
 
@@ -14,6 +17,45 @@ use crate::retry::RetryPolicy;
 use crate::sse::SseParser;
 use crate::stream::StreamEvent;
 use crate::stream_decode::{AnthropicDecoder, CcDecoder, StreamDecoder};
+
+/// Maximum `Retry-After` duration we will honor from an upstream response.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+
+/// An upstream call failure paired with an optional server-supplied `Retry-After` cooldown.
+#[derive(Debug, Clone)]
+pub struct UpstreamFailure {
+    pub error: CoreError,
+    pub retry_after: Option<Duration>,
+}
+
+impl From<CoreError> for UpstreamFailure {
+    fn from(error: CoreError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
+/// Parse `retry-after-ms` (ms) or `retry-after` (integer seconds) from upstream response headers,
+/// clamped to [`MAX_RETRY_AFTER`].
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Some(Duration::from_millis(ms).min(MAX_RETRY_AFTER));
+    }
+    if let Some(secs) = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+    }
+    None
+}
 
 /// A direct-to-provider client.
 pub struct Client {
@@ -75,7 +117,11 @@ impl Client {
         format!("{}{}", self.config.base_url.trim_end_matches('/'), path)
     }
 
-    fn build_request(&self, body: &Value) -> reqwest::RequestBuilder {
+    fn build_request(
+        &self,
+        body: &Value,
+        extra_headers: &HashMap<String, String>,
+    ) -> reqwest::RequestBuilder {
         let mut rb = self.http.post(self.endpoint()).json(body);
         match self.config.dialect {
             Dialect::Anthropic => {
@@ -88,22 +134,26 @@ impl Client {
         for (k, v) in &self.config.default_headers {
             rb = rb.header(k, v);
         }
+        for (k, v) in extra_headers {
+            let lower = k.to_ascii_lowercase();
+            if lower == "authorization" || lower == "x-api-key" || lower == "host" {
+                continue;
+            }
+            rb = rb.header(k, v);
+        }
         rb
     }
 
     /// Non-streaming request: build → POST → parse, with retry (`DESIGN.md` §15.2).
     pub async fn create(&self, req: &Request) -> Result<Response, CoreError> {
-        let mut req2 = req.clone();
-        req2.stream = false;
-        let body = self.provider.build_payload(&req2);
-
+        let empty = HashMap::new();
         let mut attempt = 0;
         loop {
-            match self.do_create(&body).await {
+            match self.create_once_with_headers(req, &empty).await {
                 Ok(r) => return Ok(r),
-                Err(e) => {
-                    if attempt >= self.retry.max_retries || !self.retry.should_retry(&e) {
-                        return Err(e);
+                Err(fail) => {
+                    if attempt >= self.retry.max_retries || !self.retry.should_retry(&fail.error) {
+                        return Err(fail.error);
                     }
                     tokio::time::sleep(self.retry.delay(attempt)).await;
                     attempt += 1;
@@ -112,16 +162,30 @@ impl Client {
         }
     }
 
-    async fn do_create(&self, body: &Value) -> Result<Response, CoreError> {
-        let resp = self.build_request(body).send().await.map_err(io_err)?;
+    /// Single non-streaming HTTP attempt with optional extra headers and no internal retry sleep.
+    /// Returns [`UpstreamFailure`] carrying any upstream `Retry-After` header so a caller pool can
+    /// apply per-key cooldown and rotate immediately.
+    pub async fn create_once_with_headers(
+        &self,
+        req: &Request,
+        extra_headers: &HashMap<String, String>,
+    ) -> Result<Response, UpstreamFailure> {
+        let mut req2 = req.clone();
+        req2.stream = false;
+        let body = self.provider.build_payload(&req2);
+        let resp = self
+            .build_request(&body, extra_headers)
+            .send()
+            .await
+            .map_err(io_err)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_error(status, resp).await);
+            return Err(map_failure(status, resp).await);
         }
         let json: Value = resp.json().await.map_err(|e| CoreError::Serde {
             message: e.to_string(),
         })?;
-        self.provider.parse_response(&json)
+        self.provider.parse_response(&json).map_err(Into::into)
     }
 
     /// Streaming request → a boxed stream of canonical events (`DESIGN.md` §6.1, §6.6).
@@ -132,14 +196,31 @@ impl Client {
         &self,
         req: &Request,
     ) -> Result<BoxStream<'static, Result<StreamEvent, CoreError>>, CoreError> {
+        let empty = HashMap::new();
+        self.stream_with_headers(req, &empty)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// Streaming request with optional extra headers, returning [`UpstreamFailure`] (including
+    /// `Retry-After`) if stream establishment fails.
+    pub async fn stream_with_headers(
+        &self,
+        req: &Request,
+        extra_headers: &HashMap<String, String>,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, CoreError>>, UpstreamFailure> {
         let mut req2 = req.clone();
         req2.stream = true;
         let body = self.provider.build_payload(&req2);
 
-        let resp = self.build_request(&body).send().await.map_err(io_err)?;
+        let resp = self
+            .build_request(&body, extra_headers)
+            .send()
+            .await
+            .map_err(io_err)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_error(status, resp).await);
+            return Err(map_failure(status, resp).await);
         }
 
         let mut decoder: Box<dyn StreamDecoder> = match self.config.dialect {
@@ -179,8 +260,10 @@ impl Client {
     }
 }
 
-/// Map a non-2xx upstream response onto a [`CoreError`] (`DESIGN.md` §15.1).
-async fn map_error(status: reqwest::StatusCode, resp: reqwest::Response) -> CoreError {
+/// Map a non-2xx upstream response onto an [`UpstreamFailure`] (`DESIGN.md` §15.1), preserving
+/// any `Retry-After` / `Retry-After-Ms` header before consuming the body.
+async fn map_failure(status: reqwest::StatusCode, resp: reqwest::Response) -> UpstreamFailure {
+    let retry_after = parse_retry_after(resp.headers());
     let raw = resp.json::<Value>().await.ok();
     let message = raw.as_ref().and_then(error_message).unwrap_or_else(|| {
         status
@@ -188,7 +271,7 @@ async fn map_error(status: reqwest::StatusCode, resp: reqwest::Response) -> Core
             .unwrap_or("upstream error")
             .to_string()
     });
-    match status.as_u16() {
+    let error = match status.as_u16() {
         400 => CoreError::InvalidRequest { message },
         401 | 403 => CoreError::Unauthorized { message },
         404 => CoreError::NotFound { message },
@@ -198,7 +281,8 @@ async fn map_error(status: reqwest::StatusCode, resp: reqwest::Response) -> Core
             message,
             raw,
         },
-    }
+    };
+    UpstreamFailure { error, retry_after }
 }
 
 fn error_message(v: &Value) -> Option<String> {
@@ -207,4 +291,28 @@ fn error_message(v: &Value) -> Option<String> {
         .and_then(|m| m.as_str())
         .map(String::from)
         .or_else(|| v.get("message").and_then(|m| m.as_str()).map(String::from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn parse_retry_after_seconds_and_ms() {
+        let mut h = HeaderMap::new();
+        assert_eq!(parse_retry_after(&h), None);
+
+        h.insert("retry-after", HeaderValue::from_static("12"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(12)));
+
+        // retry-after-ms takes precedence when both are present.
+        h.insert("retry-after-ms", HeaderValue::from_static("2500"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_millis(2500)));
+
+        // Huge values are clamped.
+        h.insert("retry-after", HeaderValue::from_static("999999"));
+        h.remove("retry-after-ms");
+        assert_eq!(parse_retry_after(&h), Some(MAX_RETRY_AFTER));
+    }
 }

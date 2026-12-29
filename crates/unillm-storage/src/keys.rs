@@ -27,6 +27,18 @@ pub fn key_prefix(secret: &str) -> String {
     secret.chars().take(8).collect()
 }
 
+/// Mask an upstream provider API key for safe display in admin responses and logs.
+/// Keys of length <= 8 become `"****"`; longer keys show only the first 4 and last 4 characters.
+pub fn mask_api_key(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 8 {
+        return "****".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}...{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,5 +62,12 @@ mod tests {
         assert!(s1.starts_with("sk-unillm-"));
         assert_ne!(s1, s2);
         assert_eq!(key_prefix(&s1), &s1[..8]);
+    }
+
+    #[test]
+    fn mask_api_key_hides_middle() {
+        assert_eq!(mask_api_key("short"), "****");
+        assert_eq!(mask_api_key("12345678"), "****");
+        assert_eq!(mask_api_key("sk-proj-abcdef9876"), "sk-p...9876");
     }
 }

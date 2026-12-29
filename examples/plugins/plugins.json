@@ -1,0 +1,29 @@
+[
+  {
+    "id": "example-plugin",
+    "name": "unillm-example-plugin",
+    "endpoint": "http://127.0.0.1:50051",
+    "enabled": true,
+    "priority": 10,
+    "timeout_ms": 3000,
+    "failure_mode": "fail_open",
+    "hooks": ["on_request", "on_response", "on_stream_event", "on_error"],
+    "model_filter": ["*"],
+    "config": {
+      "blocked_terms": ["drop table", "rm -rf /"],
+      "canned_triggers": {
+        "ping": "pong from unillm-example-plugin"
+      },
+      "inject_system_prefix": "You are running behind unillm-proxy. Answer concisely.",
+      "route_model_map": {
+        "legacy-gpt": "gpt-4o"
+      },
+      "pin_key_header": "x-unillm-tier",
+      "pin_key_map": {
+        "vip": "openai-backup"
+      },
+      "redact_patterns": ["sk-", "Bearer "],
+      "stream_abort_terms": ["FORBIDDEN_STREAM"]
+    }
+  }
+]

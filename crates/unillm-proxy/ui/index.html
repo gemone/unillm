@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>unillm Console</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+  <div class="dot-grid" aria-hidden="true"></div>
+
+  <!-- Auth / Connect Overlay -->
+  <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-card glass">
+      <div class="brand-lockup auth-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+            <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 7L17 10V14L12 17L7 14V10L12 7Z" fill="currentColor" opacity="0.28"/>
+            <circle cx="12" cy="12" r="2.2" fill="currentColor"/>
+          </svg>
+        </span>
+        <div>
+          <h1 id="auth-title">unillm Console</h1>
+          <p class="muted">Universal LLM Gateway Control Plane</p>
+        </div>
+      </div>
+      <form id="auth-form" class="stack-md">
+        <label class="field">
+          <span>Admin Bearer Token</span>
+          <input id="auth-token-input" type="password" placeholder="UNILLM_ADMIN_TOKEN" autocomplete="off" required />
+        </label>
+        <p id="auth-error" class="form-error hidden"></p>
+        <button type="submit" class="btn btn-primary btn-full">Connect to Proxy</button>
+      </form>
+      <div class="auth-footer">
+        <span class="muted">Stored in <code>sessionStorage</code> only.</span>
+        <button id="auth-skip-btn" type="button" class="btn btn-ghost btn-sm">Open Playground Only</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- App Shell -->
+  <div id="app-shell" class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+    <aside id="sidebar" class="sidebar glass">
+      <div class="sidebar-header">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+              <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M12 7L17 10V14L12 17L7 14V10L12 7Z" fill="currentColor" opacity="0.28"/>
+              <circle cx="12" cy="12" r="2.2" fill="currentColor"/>
+            </svg>
+          </span>
+          <div>
+            <div class="brand-name">unillm</div>
+            <div class="brand-sub">Gateway Console</div>
+          </div>
+        </div>
+        <button id="sidebar-close" class="icon-btn mobile-only" type="button" aria-label="Close navigation">✕</button>
+      </div>
+
+      <nav class="nav" aria-label="Primary">
+        <button class="nav-item active" data-view="overview" type="button">
+          <span class="nav-icon">◈</span><span>Overview</span>
+        </button>
+        <button class="nav-item" data-view="playground" type="button">
+          <span class="nav-icon">▶</span><span>Playground</span>
+        </button>
+        <div class="nav-label">Traffic &amp; Resilience</div>
+        <button class="nav-item" data-view="providers" type="button">
+          <span class="nav-icon">⚿</span><span>Providers</span>
+        </button>
+        <button class="nav-item" data-view="plugins" type="button">
+          <span class="nav-icon">⬡</span><span>Proto Plugins</span>
+        </button>
+        <button class="nav-item" data-view="routes" type="button">
+          <span class="nav-icon">⇄</span><span>Routes &amp; Models</span>
+        </button>
+        <div class="nav-label">Access &amp; Telemetry</div>
+        <button class="nav-item" data-view="virtual-keys" type="button">
+          <span class="nav-icon">⌘</span><span>Virtual Keys</span>
+        </button>
+        <button class="nav-item" data-view="logs" type="button">
+          <span class="nav-icon">≡</span><span>Logs, Usage &amp; Cache</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a href="/docs" target="_blank" rel="noreferrer" class="ext-link">OpenAPI Docs ↗</a>
+        <a href="/metrics" target="_blank" rel="noreferrer" class="ext-link">Prometheus Metrics ↗</a>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar glass">
+        <div class="topbar-left">
+          <button id="menu-btn" class="icon-btn mobile-only" type="button" aria-label="Open navigation">☰</button>
+          <div>
+            <h2 id="view-title" class="view-title">Overview</h2>
+          </div>
+          <div class="status-pills">
+            <span id="health-pill" class="pill pill-muted"><span class="dot"></span>health</span>
+            <span id="ready-pill" class="pill pill-muted"><span class="dot"></span>ready</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button" title="Refresh active view">↻ Refresh</button>
+          <button id="theme-btn" class="btn btn-ghost btn-sm" type="button" title="Toggle theme">◐ Theme</button>
+          <button id="token-btn" class="btn btn-secondary btn-sm" type="button">Admin Token</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <!-- OVERVIEW -->
+        <section id="view-overview" class="view active">
+          <div class="kpi-grid">
+            <article class="kpi-card glass">
+              <div class="kpi-label">Total Requests</div>
+              <div id="kpi-requests" class="kpi-value mono">—</div>
+              <div class="kpi-meta muted">All logged traffic</div>
+            </article>
+            <article class="kpi-card glass">
+              <div class="kpi-label">Total Tokens</div>
+              <div id="kpi-tokens" class="kpi-value mono">—</div>
+              <div id="kpi-cache-read" class="kpi-meta muted">Cache read: —</div>
+            </article>
+            <article class="kpi-card glass">
+              <div class="kpi-label">Estimated Cost</div>
+              <div id="kpi-cost" class="kpi-value mono">—</div>
+              <div class="kpi-meta muted">USD (catalog / upstream)</div>
+            </article>
+            <article class="kpi-card glass">
+              <div class="kpi-label">Pool &amp; Plugins</div>
+              <div id="kpi-pool" class="kpi-value mono">—</div>
+              <div id="kpi-pool-meta" class="kpi-meta muted">Provider keys · plugins</div>
+            </article>
+          </div>
+
+          <div class="split-grid">
+            <article class="card glass">
+              <div class="card-header">
+                <h3>Usage Breakdown</h3>
+                <div class="segmented" id="overview-group-tabs">
+                  <button type="button" data-group="model" class="active">Model</button>
+                  <button type="button" data-group="provider">Provider</button>
+                  <button type="button" data-group="day">Day</button>
+                </div>
+              </div>
+              <div id="overview-chart" class="bar-chart"></div>
+            </article>
+
+            <article class="card glass">
+              <div class="card-header">
+                <h3>Provider Health</h3>
+                <button type="button" class="btn btn-ghost btn-sm" data-goto="providers">Manage →</button>
+              </div>
+              <div id="overview-pools" class="stack-sm"></div>
+            </article>
+          </div>
+
+          <article class="card glass">
+            <div class="card-header">
+              <h3>Recent Requests</h3>
+              <button type="button" class="btn btn-ghost btn-sm" data-goto="logs">All Logs →</button>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Provider / Model</th>
+                    <th>Format</th>
+                    <th>Status</th>
+                    <th>Cache</th>
+                    <th>Latency</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-logs-body"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- PLAYGROUND -->
+        <section id="view-playground" class="view">
+          <div class="playground-grid">
+            <article class="card glass stack-md">
+              <div class="card-header">
+                <h3>Request Composer</h3>
+                <label class="toggle">
+                  <input id="pg-stream" type="checkbox" checked />
+                  <span>SSE Stream</span>
+                </label>
+              </div>
+
+              <div class="field">
+                <span class="field-label">Virtual Key (Client Bearer Token)</span>
+                <div class="input-group">
+                  <input id="pg-key" type="password" placeholder="sk-unillm-... or UNILLM_SEED_KEY" autocomplete="off" />
+                  <button id="pg-key-toggle" class="btn btn-ghost btn-sm" type="button">Show</button>
+                  <button id="pg-quick-mint" class="btn btn-secondary btn-sm hidden" type="button">+ Quick Mint</button>
+                </div>
+                <span class="field-hint">Used for <code>/v1/*</code> requests — not Admin Token or Upstream Provider Key.</span>
+                <div id="pg-session-keys" class="session-key-chips hidden"></div>
+              </div>
+
+              <div class="form-row">
+                <label class="field">
+                  <span>Inbound Endpoint</span>
+                  <select id="pg-inbound">
+                    <option value="/v1/chat/completions">OpenAI Chat (/v1/chat/completions)</option>
+                    <option value="/v1/messages">Anthropic (/v1/messages)</option>
+                    <option value="/unillm/v1/responses">Canonical (/unillm/v1/responses)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Outbound Override</span>
+                  <select id="pg-outbound">
+                    <option value="">Match inbound</option>
+                    <option value="openai_chat">openai_chat</option>
+                    <option value="anthropic">anthropic</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="form-row">
+                <label class="field">
+                  <span>Model / Alias</span>
+                  <input id="pg-model" type="text" list="pg-models-datalist" value="gpt-4o" placeholder="gpt-4o" />
+                  <datalist id="pg-models-datalist"></datalist>
+                </label>
+                <label class="field">
+                  <span>Max Tokens</span>
+                  <input id="pg-max-tokens" type="number" min="1" max="16384" value="512" />
+                </label>
+                <label class="field">
+                  <span>Temperature</span>
+                  <input id="pg-temp" type="number" min="0" max="2" step="0.1" value="0.7" />
+                </label>
+              </div>
+
+              <label class="field">
+                <span>Extra Header (optional, e.g. <code>x-unillm-tier: vip</code>)</span>
+                <input id="pg-header" type="text" placeholder="header-name: value" />
+              </label>
+
+              <label class="field">
+                <span>System Instructions</span>
+                <textarea id="pg-system" rows="2" placeholder="Optional system prompt..."></textarea>
+              </label>
+
+              <label class="field">
+                <span>User Prompt</span>
+                <textarea id="pg-prompt" rows="4" placeholder="Say hello or send 'ping' to test the example plugin immediate hook...">Hello! Introduce yourself in one sentence.</textarea>
+              </label>
+
+              <div class="btn-row">
+                <button id="pg-send-btn" class="btn btn-primary" type="button">Send Request</button>
+                <button id="pg-stop-btn" class="btn btn-danger hidden" type="button">Stop Stream</button>
+                <button id="pg-clear-btn" class="btn btn-ghost" type="button">Clear</button>
+              </div>
+            </article>
+
+            <article class="card glass stack-md">
+              <div class="card-header">
+                <h3>Response</h3>
+                <div class="segmented" id="pg-resp-tabs">
+                  <button type="button" data-tab="rendered" class="active">Output</button>
+                  <button type="button" data-tab="wire">Raw Wire</button>
+                </div>
+              </div>
+              <div id="pg-meta" class="meta-strip"></div>
+              <div id="pg-reasoning-wrap" class="reasoning-box hidden">
+                <div class="reasoning-title">Reasoning / Thinking</div>
+                <pre id="pg-reasoning" class="mono pre-wrap"></pre>
+              </div>
+              <div id="pg-output-pane">
+                <pre id="pg-output" class="output-surface pre-wrap">Send a request to inspect responses, streaming deltas, plugin headers, and cache behavior.</pre>
+              </div>
+              <div id="pg-wire-pane" class="hidden">
+                <pre id="pg-wire" class="output-surface mono pre-wrap"></pre>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- PROVIDERS (1 Provider -> N Keys) -->
+        <section id="view-providers" class="view">
+          <div class="section-bar">
+            <p class="muted">Configure upstream <strong>Providers</strong> (protocol, shared base URL, retries, headers), then attach multiple weighted <strong>API Keys</strong> under each provider.</p>
+            <button id="add-provider-btn" class="btn btn-primary" type="button">+ Add Provider</button>
+          </div>
+          <div id="providers-container" class="stack-lg"></div>
+        </section>
+
+        <!-- PROTO PLUGINS -->
+        <section id="view-plugins" class="view">
+          <div class="section-bar">
+            <p class="muted">Priority-ordered gRPC / Protobuf plugin chain (<code>unillm.plugin.v1.PluginService</code>, agentgateway-inspired).</p>
+            <button id="add-plugin-btn" class="btn btn-primary" type="button">+ Register Plugin</button>
+          </div>
+
+          <article class="card glass">
+            <div class="card-header">
+              <h3>Execution Pipeline</h3>
+              <span class="muted text-sm">Ascending priority order</span>
+            </div>
+            <div id="plugin-pipeline" class="pipeline-strip"></div>
+          </article>
+
+          <article class="card glass">
+            <div class="card-header"><h3>Registered Plugins</h3></div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Priority</th>
+                    <th>Name &amp; Endpoint</th>
+                    <th>Hooks</th>
+                    <th>Failure Mode</th>
+                    <th>Models</th>
+                    <th>Source</th>
+                    <th>Enabled</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="plugins-body"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- ROUTES & MODELS -->
+        <section id="view-routes" class="view">
+          <div class="section-bar">
+            <div class="segmented" id="routes-subtabs">
+              <button type="button" data-subtab="routes" class="active">Routes</button>
+              <button type="button" data-subtab="models">Model Catalog</button>
+            </div>
+            <div>
+              <button id="add-route-btn" class="btn btn-primary" type="button">+ Add Route</button>
+              <button id="add-model-btn" class="btn btn-primary hidden" type="button">+ Add Model</button>
+            </div>
+          </div>
+
+          <div id="routes-pane" class="card glass">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Alias</th>
+                    <th>Scope</th>
+                    <th>Routing Chain (Primary → Fallbacks)</th>
+                    <th>Priority</th>
+                    <th>Enabled</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="routes-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="models-pane" class="card glass hidden">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Provider</th>
+                    <th>Native Model</th>
+                    <th>Display Name</th>
+                    <th>Context / Max Out</th>
+                    <th>Pricing ($/1M)</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="models-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIRTUAL KEYS -->
+        <section id="view-virtual-keys" class="view">
+          <div id="minted-key-banner" class="banner banner-success hidden">
+            <div>
+              <strong>New Virtual Key minted (shown once):</strong>
+              <code id="minted-key-value" class="mono"></code>
+            </div>
+            <div class="btn-row">
+              <button id="copy-minted-btn" class="btn btn-sm btn-secondary" type="button">Copy Secret</button>
+              <button id="use-in-pg-btn" class="btn btn-sm btn-primary" type="button">Use in Playground</button>
+              <button id="dismiss-minted-btn" class="btn btn-sm btn-ghost" type="button">Dismiss</button>
+            </div>
+          </div>
+          <div class="banner banner-info">
+            <div>
+              <strong>How Virtual Keys work (3 key types in unillm):</strong>
+              <ul>
+                <li><strong>Virtual Keys</strong> (this page) — client API keys sent as <code>Authorization: Bearer &lt;secret&gt;</code> to call <code>/v1/*</code> and <strong>Playground</strong>.</li>
+                <li><strong>Admin Token</strong> (top-right button) — only for logging into this Console and <code>/admin/*</code>.</li>
+                <li><strong>Upstream Keys</strong> (under <strong>Providers</strong>) — real provider secrets used by the proxy to call LLMs.</li>
+                <li>Only a one-way <strong>SHA-256 hash</strong> and 8-char prefix are stored in the DB. Full secrets are shown <strong>once</strong> at minting (or set via <code>UNILLM_SEED_KEY</code>). Keys minted in this browser tab stay copyable until the tab closes.</li>
+              </ul>
+            </div>
+          </div>
+          <div class="section-bar">
+            <p class="muted">Manage client API keys, scopes, model allowlists, RPM/TPM, daily token budget, and concurrency limits.</p>
+            <button id="add-vkey-btn" class="btn btn-primary" type="button">+ Mint Virtual Key</button>
+          </div>
+          <article class="card glass">
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>API Key</th>
+                    <th>Tenant</th>
+                    <th>Scopes &amp; Models</th>
+                    <th>Limits</th>
+                    <th>Status &amp; Created</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="vkeys-body"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- LOGS, USAGE & CACHE -->
+        <section id="view-logs" class="view">
+          <article class="card glass stack-md">
+            <div class="card-header">
+              <h3>Metrics &amp; Live Token Rate</h3>
+              <a href="/metrics" target="_blank" rel="noreferrer" class="ext-link">/metrics ↗</a>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Provider / Model</th>
+                    <th>Calls (Stream)</th>
+                    <th>Tokens (In / Out / Total)</th>
+                    <th>Live Rate (tok/s · TPM)</th>
+                    <th>Gen Speed (Last / Avg tok/s)</th>
+                    <th>Avg TTFT</th>
+                  </tr>
+                </thead>
+                <tbody id="metrics-summary-body"></tbody>
+              </table>
+            </div>
+            <div class="subsection-divider stack-sm">
+              <div class="btn-row">
+                <label class="toggle"><input id="mc-enabled" type="checkbox" checked /><span>Enabled</span></label>
+                <label class="toggle"><input id="mc-token-rate" type="checkbox" checked /><span>Token Rate</span></label>
+                <label class="toggle"><input id="mc-model-usage" type="checkbox" checked /><span>Model Usage</span></label>
+                <label class="toggle"><input id="mc-key-label" type="checkbox" /><span>Include Key Prefix Label</span></label>
+              </div>
+              <div class="form-row">
+                <label class="field"><span>Metric Prefix</span><input id="mc-prefix" type="text" value="unillm" /></label>
+                <label class="field"><span>Rate Window (sec)</span><input id="mc-window" type="number" min="1" max="86400" value="60" /></label>
+                <label class="field"><span>TPS Buckets (comma-separated)</span><input id="mc-buckets" type="text" placeholder="1, 5, 10, 20, 50, 100" /></label>
+              </div>
+              <div class="btn-row">
+                <button id="mc-save-btn" class="btn btn-primary btn-sm" type="button">Save Metrics Config</button>
+                <span class="field-hint">Runtime overrides for <code>/metrics</code> (env: <code>UNILLM_METRICS_*</code> / <code>UNILLM_METRICS_CONFIG</code>).</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="card glass stack-md">
+            <div class="card-header">
+              <h3>Response Cache Control</h3>
+            </div>
+            <div class="inline-form">
+              <input id="cache-scope" type="text" placeholder="Scope (virtual key UUID, optional)" />
+              <input id="cache-hash" type="text" placeholder="Cache key hash (optional)" />
+              <button id="cache-flush-btn" class="btn btn-danger" type="button">Invalidate Cache</button>
+            </div>
+          </article>
+
+          <article class="card glass stack-md">
+            <div class="card-header">
+              <h3>Usage Analytics</h3>
+              <select id="usage-group-select" class="select-sm">
+                <option value="model">Group by Model</option>
+                <option value="provider">Group by Provider</option>
+                <option value="key">Group by Key</option>
+                <option value="day">Group by Day</option>
+                <option value="">Total (ungrouped)</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Group</th>
+                    <th>Requests</th>
+                    <th>Input</th>
+                    <th>Output</th>
+                    <th>Cache Read</th>
+                    <th>Cache Write</th>
+                    <th>Cost (USD)</th>
+                  </tr>
+                </thead>
+                <tbody id="usage-body"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card glass stack-md">
+            <div class="card-header">
+              <h3>Request Logs</h3>
+              <div class="inline-form">
+                <input id="logs-key-filter" type="text" placeholder="Filter by key UUID" />
+                <select id="logs-limit-select" class="select-sm">
+                  <option value="50">50 rows</option>
+                  <option value="100" selected>100 rows</option>
+                  <option value="200">200 rows</option>
+                </select>
+                <button id="logs-filter-btn" class="btn btn-ghost btn-sm" type="button">Apply</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Request ID</th>
+                    <th>Provider / Model</th>
+                    <th>In → Out</th>
+                    <th>Status</th>
+                    <th>Cache</th>
+                    <th>Latency</th>
+                  </tr>
+                </thead>
+                <tbody id="logs-body"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Generic Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal glass">
+      <div class="modal-header">
+        <h3 id="modal-title">Modal</h3>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="modal-form" class="stack-md">
+        <div id="modal-body" class="stack-md"></div>
+        <p id="modal-error" class="form-error hidden"></p>
+        <div class="modal-footer">
+          <button id="modal-cancel" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="modal-submit" class="btn btn-primary" type="submit">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toasts -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>

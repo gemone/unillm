@@ -1,12 +1,11 @@
 //! axum application: the request handler pipeline (`DESIGN.md` §10.3).
 //!
-//! The pipeline: authenticate virtual key → detect inbound format → parse to canonical → enforce
-//! §16 caps → rate-limit/acquire (§12, M4.4) → resolve route (DB-backed, M4.3) → validate
-//! (allowlist + catalog) → walk the (primary, fallbacks) chain calling the backend `Client` →
-//! translate the response into the client's outbound format. Streaming requests are re-translated
-//! event-by-event (`DESIGN.md` §10.5); the rate-limit concurrency slot releases when the stream
-//! ends or the client drops. Each request is logged (metadata + usage only, no bodies) via a
-//! fire-and-forget write (`DESIGN.md` §10.3 step 9, §16).
+//! Pipeline: authenticate virtual key → detect inbound format → parse to canonical → enforce §16
+//! caps → rate-limit/acquire (§12) → `OnRequest` proto plugin chain (agentgateway-inspired) →
+//! cache lookup → resolve route → validate (allowlist + catalog) → walk `(primary, fallbacks)`
+//! using each provider's weighted multi-key pool (Bifrost-inspired) → `OnResponse` proto plugin
+//! chain (or bidirectional `OnStreamEvent` pipeline for streaming) → translate outbound → log +
+//! metrics.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,22 +13,26 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::HeaderValue;
-use axum::http::StatusCode;
+use axum::http::header::HeaderName;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::BoxStream;
 use serde_json::Value;
 
 use unillm_core::ir::{ModelRef, Request as CanonicalRequest};
-use unillm_core::retry::RetryPolicy;
+use unillm_core::retry::{ErrorClass, classify_error};
 use unillm_core::stream::StreamEvent;
 use unillm_core::{Client as CoreClient, CoreError, ProviderId};
+use unillm_plugin::{
+    PluginManager, RequestPluginOutcome, ResponsePluginOutcome, StreamEventOutcome, StreamPipeline,
+    pb,
+};
 use unillm_storage::{
-    CacheStore, KeyLimits, KeyStore, LogStore, ModelStore, RateDecision, RateHeaders, RateLimiter,
-    RouteStore, TokenActual, VirtualKey,
+    CacheStore, KeyLimits, KeyStore, LogStore, ModelStore, PluginStore, ProviderKeyStore,
+    ProviderStore, RateDecision, RateHeaders, RateLimiter, RouteStore, TokenActual, VirtualKey,
 };
 use uuid::Uuid;
 
@@ -37,7 +40,7 @@ use tracing::Instrument;
 
 use crate::config::RequestLimits;
 use crate::inbound::{Format, detect_format, parse_request};
-use crate::metrics::{CacheOutcome, Metrics};
+use crate::metrics::{CacheOutcome, Metrics, RequestObservation};
 use crate::middleware::auth::{authenticate, extract_token, reject_query_key, require_scope};
 use crate::middleware::cache::{
     CacheConfig, cache_key, cacheable, decode_response, encode_response,
@@ -48,7 +51,8 @@ use crate::middleware::rate_limit::{
 };
 use crate::outbound::build_response;
 use crate::outbound::stream::encoder_for;
-use crate::route::{RouteTarget, row_to_chain};
+use crate::provider_pool::{ProviderRegistry, provider_snake};
+use crate::route::{RouteTarget, row_to_chain_with_registry};
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
@@ -59,16 +63,20 @@ pub struct Stores {
     pub routes: Arc<dyn RouteStore>,
     pub models: Arc<dyn ModelStore>,
     pub logs: Arc<dyn LogStore>,
+    pub providers_store: Arc<dyn ProviderStore>,
+    pub provider_keys: Arc<dyn ProviderKeyStore>,
+    pub plugins: Arc<dyn PluginStore>,
     pub rate_limiter: Arc<dyn RateLimiter>,
     /// Exact-hash response cache (`DESIGN.md` §7.4). In-memory now; Redis/DB behind the same trait.
     pub cache: Arc<dyn CacheStore>,
 }
 
-/// Shared proxy state: per-provider backend clients, the storage+limits layer, auth secrets, and
-/// inbound request caps.
+/// Shared proxy state: multi-key provider registry, plugin manager, storage+limits layer, auth
+/// secrets, and inbound request caps.
 #[derive(Clone)]
 pub struct AppState {
-    pub clients: Arc<HashMap<ProviderId, Arc<CoreClient>>>,
+    pub providers: Arc<ProviderRegistry>,
+    pub plugin_manager: Arc<PluginManager>,
     pub stores: Stores,
     pub key_pepper: String,
     pub admin_token: Option<String>,
@@ -88,7 +96,31 @@ impl AppState {
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
-            clients: Arc::new(clients),
+            providers: Arc::new(ProviderRegistry::from_clients(clients)),
+            plugin_manager: Arc::new(PluginManager::new()),
+            stores,
+            key_pepper,
+            admin_token,
+            limits,
+            cache_cfg,
+            metrics,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_providers_and_plugins(
+        providers: Arc<ProviderRegistry>,
+        plugin_manager: Arc<PluginManager>,
+        stores: Stores,
+        key_pepper: String,
+        admin_token: Option<String>,
+        limits: RequestLimits,
+        cache_cfg: CacheConfig,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            providers,
+            plugin_manager,
             stores,
             key_pepper,
             admin_token,
@@ -106,6 +138,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/messages", post(proxy))
         .route("/unillm/v1/responses", post(proxy))
         .merge(crate::admin::router(state.clone()))
+        .merge(crate::ui::router())
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
@@ -115,13 +148,9 @@ pub fn build_app(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The request id (`DESIGN.md` §17): accepted from the inbound `X-Unillm-Request-Id` header or
-/// generated, echoed on the response and stored in the request log. Carried via request extensions.
 #[derive(Clone)]
 struct RequestId(String);
 
-/// Generate/accept the request id, open a per-request tracing span, and echo the id on every
-/// response (`DESIGN.md` §17).
 async fn request_id_middleware(mut req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -145,12 +174,10 @@ async fn health() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
 }
 
-/// OpenAPI document (`DESIGN.md` §10.6, §17). Public (no secrets).
 async fn openapi_json() -> impl IntoResponse {
     Json(crate::openapi::openapi_spec())
 }
 
-/// Interactive Scalar docs (`DESIGN.md` §17). Renders `/openapi.json`.
 async fn docs() -> impl IntoResponse {
     (
         [(
@@ -161,9 +188,19 @@ async fn docs() -> impl IntoResponse {
     )
 }
 
-/// Prometheus metrics (`DESIGN.md` §17 `/metrics`).
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    if !state.metrics.is_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            "# metrics disabled by configuration\n".to_string(),
+        );
+    }
     (
+        StatusCode::OK,
         [(
             axum::http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
@@ -173,7 +210,7 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn ready(State(state): State<AppState>) -> impl IntoResponse {
-    let ready = !state.clients.is_empty();
+    let ready = state.providers.has_any_enabled_key().await;
     let code = if ready {
         StatusCode::OK
     } else {
@@ -182,21 +219,61 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     (code, Json(serde_json::json!({ "ready": ready })))
 }
 
+/// Extract inbound HTTP headers sanitized for plugins (strips credential headers).
+fn sanitize_headers_for_plugins(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for (name, value) in headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization" | "x-api-key" | "proxy-authorization" | "cookie" | "set-cookie"
+        ) {
+            continue;
+        }
+        if let Ok(v) = value.to_str() {
+            out.insert(lower, v.to_string());
+        }
+    }
+    out
+}
+
+fn apply_extra_headers(target: &mut HeaderMap, extras: &HashMap<String, String>) {
+    for (k, v) in extras {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            target.insert(name, val);
+        }
+    }
+}
+
+fn plugin_reject_response(
+    status: u16,
+    kind: &str,
+    message: &str,
+    headers: &HashMap<String, String>,
+) -> Response {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+    let body = serde_json::json!({ "error": { "kind": kind, "message": message } });
+    let mut resp = (code, Json(body)).into_response();
+    apply_extra_headers(resp.headers_mut(), headers);
+    resp
+}
+
 /// The universal translator handler (`DESIGN.md` §10.3).
 async fn proxy(State(state): State<AppState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let started = Instant::now();
-    // §17: accept an inbound request id, else generate one (the middleware echoes it on the way out).
     let request_id = req
         .extensions()
         .get::<RequestId>()
         .map(|r| r.0.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    // §16: never accept API keys as query parameters.
     if let Err(e) = reject_query_key(req.uri()) {
         return error_response(&e);
     }
-    let (format_header, response_format_header, token) = {
+    let (format_header, response_format_header, token, plugin_headers) = {
         let headers = req.headers();
         (
             headers
@@ -208,10 +285,11 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned),
             extract_token(headers),
+            sanitize_headers_for_plugins(headers),
         )
     };
 
-    // Data plane (§10.3 step 1): authenticate the virtual key, then require the `data` scope.
+    // Step 1: authenticate the virtual key, then require `data` scope.
     let key = match authenticate(&*state.stores.keys, token.as_deref(), &state.key_pepper).await {
         Ok(k) => k,
         Err(e) => return error_response(&e),
@@ -239,17 +317,16 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
     };
 
     let inbound = detect_format(&path, format_header.as_deref(), &body);
-    let canonical = match parse_request(inbound, &body) {
+    let mut canonical = match parse_request(inbound, &body) {
         Ok(r) => r,
         Err(e) => return error_response(&e),
     };
-    // §16: enforce inbound request caps.
     if let Err(e) = check_caps(&canonical, &state.limits) {
         return error_response(&e);
     }
     let outbound = pick_outbound(inbound, response_format_header.as_deref());
 
-    // Rate limit (§12): acquire under the key's limits before doing any upstream work.
+    // Rate limit (§12).
     let limits = KeyLimits::from_key(&key);
     let estimate = estimate_tokens(body_len, canonical.max_tokens);
     let rate_headers = match state
@@ -266,38 +343,140 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
         } => return rate_limited_response(retry_after, headers),
     };
 
-    // The concurrency slot acquired above is released by this guard on every exit (early validation
-    // errors, cache hit, success, all-failed) — `complete` for the usage-aware success path,
-    // `disarm` for the stream handoff, and `Drop` for everything else. No manual `release` per path.
     let mut slot = ReleaseGuard::new(state.stores.rate_limiter.clone(), key.id, limits);
 
-    // Cache lookup (`DESIGN.md` §10.3 step 5): when the response cache is on and this is a
-    // cacheable (non-stream) request, a hit short-circuits the whole upstream walk. The key is
-    // scoped to the virtual key (§7.4) — no cross-key leakage. A hit re-checks the key's model
-    // allowlist (free, synchronous) in case an admin narrowed it during the TTL.
+    // OnRequest proto plugin chain (agentgateway-inspired).
+    let mut plugin_ctx = pb::RequestContext {
+        request_id: request_id.clone(),
+        tenant_id: key.tenant_id.to_string(),
+        virtual_key_id: key.id.to_string(),
+        inbound_format: inbound.wire_name().to_string(),
+        outbound_format: outbound.wire_name().to_string(),
+        model_requested: crate::route::model_id(&canonical.model),
+        provider: String::new(),
+        native_model: String::new(),
+        provider_key_id: String::new(),
+        headers: plugin_headers,
+        metadata: HashMap::new(),
+        plugin_config_json: Vec::new(),
+    };
+    let (upstream_headers, mut plugin_response_headers, provider_key_override) = match state
+        .plugin_manager
+        .run_on_request(&mut plugin_ctx, &mut canonical)
+        .await
+    {
+        Ok(RequestPluginOutcome::Continue {
+            upstream_headers,
+            response_headers,
+            provider_key_override,
+        }) => (upstream_headers, response_headers, provider_key_override),
+        Ok(RequestPluginOutcome::Reject {
+            status,
+            kind,
+            message,
+            headers,
+        }) => {
+            state.metrics.record_plugin_outcome("on_request", "reject");
+            let log_ctx = LogContext::for_request(
+                request_id,
+                key.id,
+                key.tenant_id,
+                "plugin",
+                plugin_ctx.model_requested.clone(),
+                inbound,
+                outbound,
+                started,
+            );
+            spawn_log(
+                state.stores.logs.clone(),
+                state.stores.models.clone(),
+                log_ctx.new_request_log(status as i16),
+                None,
+            );
+            let mut r = plugin_reject_response(status, &kind, &message, &headers);
+            apply_rate_headers(r.headers_mut(), &rate_headers);
+            return r;
+        }
+        Ok(RequestPluginOutcome::Immediate { response, headers }) => {
+            state
+                .metrics
+                .record_plugin_outcome("on_request", "immediate");
+            let log_ctx = LogContext::for_request(
+                request_id,
+                key.id,
+                key.tenant_id,
+                provider_snake(response.provider),
+                response.model.clone(),
+                inbound,
+                outbound,
+                started,
+            );
+            spawn_log(
+                state.stores.logs.clone(),
+                state.stores.models.clone(),
+                log_ctx.new_request_log(200),
+                None,
+            );
+            let mut r = Json(build_response(outbound, &response)).into_response();
+            apply_extra_headers(r.headers_mut(), &headers);
+            apply_rate_headers(r.headers_mut(), &rate_headers);
+            return r;
+        }
+        Err(e) => {
+            state.metrics.record_plugin_outcome("on_request", "error");
+            return error_response(&e);
+        }
+    };
+
+    // Re-check caps after any plugin mutation.
+    if let Err(e) = check_caps(&canonical, &state.limits) {
+        return error_response(&e);
+    }
+
+    // Cache lookup (`DESIGN.md` §10.3 step 5).
     if cacheable(state.cache_cfg, &canonical) {
         let scope = key.id.to_string();
         let kh = cache_key(&canonical, &scope);
         if let Some(bytes) = state.stores.cache.get(&scope, &kh).await
-            && let Some(cached) = decode_response(&bytes)
+            && let Some(mut cached) = decode_response(&bytes)
         {
             if let Err(e) = check_allowlist(&key, &crate::route::model_id(&canonical.model)) {
                 return error_response(&e);
             }
-            // A model disabled in the catalog after the miss must not be served from cache.
             if let Err(e) = check_catalog_enabled(
                 &*state.stores.models,
-                &RouteTarget {
-                    provider: cached.provider,
-                    native_model: cached.model.clone(),
-                },
+                &RouteTarget::builtin(cached.provider, cached.model.clone()),
             )
             .await
             {
                 return error_response(&e);
             }
-            // No upstream call; the slot is released by `slot`'s `Drop` on return.
-            // Log the hit: status 200, cached=true, no usage (tokens were spent on the miss).
+            plugin_ctx.provider = provider_snake(cached.provider).to_string();
+            plugin_ctx.native_model = cached.model.clone();
+            match state
+                .plugin_manager
+                .run_on_response(&mut plugin_ctx, &mut cached)
+                .await
+            {
+                Ok(ResponsePluginOutcome::Continue { response_headers }) => {
+                    plugin_response_headers.extend(response_headers);
+                }
+                Ok(ResponsePluginOutcome::Reject {
+                    status,
+                    kind,
+                    message,
+                    headers,
+                }) => {
+                    state.metrics.record_plugin_outcome("on_response", "reject");
+                    let mut r = plugin_reject_response(status, &kind, &message, &headers);
+                    apply_rate_headers(r.headers_mut(), &rate_headers);
+                    return r;
+                }
+                Err(e) => {
+                    state.metrics.record_plugin_outcome("on_response", "error");
+                    return error_response(&e);
+                }
+            }
             let mut rec = LogContext::for_request(
                 request_id.clone(),
                 key.id,
@@ -316,29 +495,39 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
                 rec,
                 None,
             );
-            state.metrics.record(
-                provider_snake(cached.provider),
-                &cached.model,
-                200,
-                CacheOutcome::Hit,
-                started.elapsed(),
-                None,
-            );
+            state.metrics.record_observation(RequestObservation {
+                provider: provider_snake(cached.provider),
+                model: &cached.model,
+                status: 200,
+                cache: CacheOutcome::Hit,
+                stream: false,
+                latency: started.elapsed(),
+                ttft: None,
+                decode_duration: None,
+                usage: None,
+                key_prefix: Some(&key.key_prefix),
+            });
             let mut r = Json(build_response(outbound, &cached)).into_response();
             r.headers_mut()
                 .insert("x-unillm-cache", HeaderValue::from_static("HIT"));
+            apply_extra_headers(r.headers_mut(), &plugin_response_headers);
             apply_rate_headers(r.headers_mut(), &rate_headers);
             return r;
         }
     }
 
-    // Resolve the route (DB for aliases, M4.3) scoped to the key's tenant.
-    let chain =
-        match resolve_model(&*state.stores.routes, &canonical.model, Some(key.tenant_id)).await {
-            Ok(c) => c,
-            Err(e) => return error_response(&e),
-        };
-    // §10.3 step 3 (validate): key model allowlist + catalog enabled-check.
+    // Resolve the route scoped to the key's tenant (supports custom named Providers!).
+    let chain = match resolve_model(
+        &*state.stores.routes,
+        &state.providers,
+        &canonical.model,
+        Some(key.tenant_id),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return error_response(&e),
+    };
     if let Err(e) = check_allowlist(&key, &crate::route::model_id(&canonical.model)) {
         return error_response(&e);
     }
@@ -346,9 +535,6 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
         return error_response(&e);
     }
 
-    // Request/usage logging context (§10.3 step 9): metadata only, no bodies. The provider/model
-    // default to the resolved primary; the non-stream walk overrides them with the target that
-    // actually answered. `virtual_key_id` carries `key.id` for the rate-limit/stream paths.
     let log_ctx = LogContext::for_request(
         request_id,
         key.id,
@@ -358,11 +544,11 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
         inbound,
         outbound,
         started,
-    );
+    )
+    .with_key_prefix(key.key_prefix.clone())
+    .with_metrics_provider(chain[0].effective_provider_name());
 
     if canonical.stream {
-        // The streaming path moves its own body-scoped `ReleaseGuard` in to release the slot when
-        // the stream ends; disarm this one so the slot is not double-released.
         slot.disarm();
         return stream_request(
             &state,
@@ -372,34 +558,78 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
             limits,
             rate_headers,
             log_ctx,
+            plugin_ctx,
+            upstream_headers,
+            plugin_response_headers,
+            provider_key_override,
         )
         .await;
     }
 
-    let policy = RetryPolicy::default();
     let mut last_err = CoreError::NotFound {
         message: "no upstream available for this model".into(),
     };
     for target in &chain {
-        let Some(client) = state.clients.get(&target.provider) else {
-            last_err = CoreError::NotFound {
-                message: format!(
-                    "no upstream client configured for provider {:?}",
-                    target.provider
-                ),
-            };
-            continue;
-        };
-        let try_req = request_for_target(&canonical, target);
-        match client.create(&try_req).await {
-            Ok(resp) => {
+        match state
+            .providers
+            .execute_create(
+                target,
+                &canonical,
+                &upstream_headers,
+                provider_key_override.as_deref(),
+            )
+            .await
+        {
+            Ok(exec) => {
+                state
+                    .metrics
+                    .record_key_failover(provider_snake(target.provider), exec.rotations as u64);
+                let mut resp = exec.value;
                 let actual = TokenActual {
                     input: resp.usage.total_input(),
                     output: resp.usage.output_tokens,
                 };
                 let usage = usage_from(&resp.usage);
+                plugin_ctx.provider = provider_snake(target.provider).to_string();
+                plugin_ctx.native_model = target.native_model.clone();
+                plugin_ctx.provider_key_id = exec.key_id;
+
+                // Cache store the raw canonical upstream response before plugin response mutation.
+                let is_cacheable = cacheable(state.cache_cfg, &canonical);
+                let cache_bytes = if is_cacheable {
+                    Some(encode_response(&resp))
+                } else {
+                    None
+                };
+
+                match state
+                    .plugin_manager
+                    .run_on_response(&mut plugin_ctx, &mut resp)
+                    .await
+                {
+                    Ok(ResponsePluginOutcome::Continue { response_headers }) => {
+                        plugin_response_headers.extend(response_headers);
+                    }
+                    Ok(ResponsePluginOutcome::Reject {
+                        status,
+                        kind,
+                        message,
+                        headers,
+                    }) => {
+                        state.metrics.record_plugin_outcome("on_response", "reject");
+                        slot.complete(Some(actual)).await;
+                        let mut r = plugin_reject_response(status, &kind, &message, &headers);
+                        apply_rate_headers(r.headers_mut(), &rate_headers);
+                        return r;
+                    }
+                    Err(e) => {
+                        state.metrics.record_plugin_outcome("on_response", "error");
+                        slot.complete(Some(actual)).await;
+                        return error_response(&e);
+                    }
+                }
+
                 slot.complete(Some(actual)).await;
-                // §10.3 step 9: log the answered target + actual usage (no body).
                 let mut rec = log_ctx.new_request_log(200);
                 rec.provider = provider_snake(target.provider).to_string();
                 rec.model = target.native_model.clone();
@@ -409,34 +639,39 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
                     rec,
                     Some(usage),
                 );
-                state.metrics.record(
-                    provider_snake(target.provider),
-                    &target.native_model,
-                    200,
-                    if cacheable(state.cache_cfg, &canonical) {
+                state.metrics.record_observation(RequestObservation {
+                    provider: &target.effective_provider_name(),
+                    model: &target.native_model,
+                    status: 200,
+                    cache: if is_cacheable {
                         CacheOutcome::Miss
                     } else {
                         CacheOutcome::None
                     },
-                    started.elapsed(),
-                    Some(&usage),
-                );
+                    stream: false,
+                    latency: started.elapsed(),
+                    ttft: None,
+                    decode_duration: None,
+                    usage: Some(&usage),
+                    key_prefix: Some(&key.key_prefix),
+                });
                 let mut r = Json(build_response(outbound, &resp)).into_response();
-                if cacheable(state.cache_cfg, &canonical) {
+                if let Some(bytes) = cache_bytes {
                     let scope = key.id.to_string();
                     let kh = cache_key(&canonical, &scope);
                     state
                         .stores
                         .cache
-                        .put(&scope, &kh, encode_response(&resp), state.cache_cfg.ttl)
+                        .put(&scope, &kh, bytes, state.cache_cfg.ttl)
                         .await;
                     r.headers_mut()
                         .insert("x-unillm-cache", HeaderValue::from_static("MISS"));
                 }
+                apply_extra_headers(r.headers_mut(), &plugin_response_headers);
                 apply_rate_headers(r.headers_mut(), &rate_headers);
                 return r;
             }
-            Err(e) if policy.should_retry(&e) => {
+            Err(e) if classify_error(&e) != ErrorClass::ClientError => {
                 last_err = e;
                 continue;
             }
@@ -451,37 +686,49 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
                     rec,
                     None,
                 );
-                state.metrics.record(
-                    provider_snake(target.provider),
-                    &target.native_model,
+                state.metrics.record_observation(RequestObservation {
+                    provider: &target.effective_provider_name(),
+                    model: &target.native_model,
                     status,
-                    CacheOutcome::None,
-                    started.elapsed(),
-                    None,
-                );
+                    cache: CacheOutcome::None,
+                    stream: false,
+                    latency: started.elapsed(),
+                    ttft: None,
+                    decode_duration: None,
+                    usage: None,
+                    key_prefix: Some(&key.key_prefix),
+                });
+                state.plugin_manager.run_on_error(plugin_ctx, &e).await;
                 return error_response(&e);
             }
         }
     }
     let status = last_err.status_code() as i16;
-    state.metrics.record(
-        provider_snake(chain[0].provider),
-        &chain[0].native_model,
+    state.metrics.record_observation(RequestObservation {
+        provider: &chain[0].effective_provider_name(),
+        model: &chain[0].native_model,
         status,
-        CacheOutcome::None,
-        started.elapsed(),
-        None,
-    );
+        cache: CacheOutcome::None,
+        stream: false,
+        latency: started.elapsed(),
+        ttft: None,
+        decode_duration: None,
+        usage: None,
+        key_prefix: Some(&key.key_prefix),
+    });
     spawn_log(
         state.stores.logs.clone(),
         state.stores.models.clone(),
         log_ctx.new_request_log(status),
         None,
     );
+    state
+        .plugin_manager
+        .run_on_error(plugin_ctx, &last_err)
+        .await;
     error_response(&last_err)
 }
 
-/// §16 inbound caps (`DESIGN.md` §16): input items, tools, output tokens.
 fn check_caps(req: &CanonicalRequest, limits: &RequestLimits) -> Result<(), CoreError> {
     if req.input.len() > limits.max_input_items {
         return Err(CoreError::InvalidRequest {
@@ -513,19 +760,16 @@ fn check_caps(req: &CanonicalRequest, limits: &RequestLimits) -> Result<(), Core
     Ok(())
 }
 
-/// Resolve a [`ModelRef`] into an ordered target chain (`DESIGN.md` §10.2). An explicit
-/// `(provider, model)` pair is a single-target chain; an alias is looked up in the route store
-/// (tenant-scoped, falling back to the global default).
 async fn resolve_model(
     store: &dyn RouteStore,
+    registry: &ProviderRegistry,
     model: &ModelRef,
     tenant: Option<Uuid>,
 ) -> Result<Vec<RouteTarget>, CoreError> {
     match model {
-        ModelRef::Explicit { provider, model } => Ok(vec![RouteTarget {
-            provider: *provider,
-            native_model: model.clone(),
-        }]),
+        ModelRef::Explicit { provider, model } => {
+            Ok(vec![RouteTarget::builtin(*provider, model.clone())])
+        }
         ModelRef::Alias(alias) => {
             let row = store
                 .resolve(alias, tenant)
@@ -536,12 +780,11 @@ async fn resolve_model(
                 .ok_or_else(|| CoreError::NotFound {
                     message: format!("no route for model alias '{alias}'"),
                 })?;
-            row_to_chain(&row)
+            row_to_chain_with_registry(&row, registry).await
         }
     }
 }
 
-/// The key's `model_allowlist` (if set) must contain the requested model id (`DESIGN.md` §10.3 step 3).
 fn check_allowlist(key: &VirtualKey, requested: &str) -> Result<(), CoreError> {
     if let Some(allowed) = &key.model_allowlist
         && !allowed.iter().any(|m| m == requested)
@@ -553,8 +796,6 @@ fn check_allowlist(key: &VirtualKey, requested: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Best-effort catalog check (`DESIGN.md` §13.2): if the primary model is registered and disabled,
-/// reject. Models absent from the catalog are allowed (the catalog is optional metadata).
 async fn check_catalog_enabled(
     store: &dyn ModelStore,
     target: &RouteTarget,
@@ -562,42 +803,16 @@ async fn check_catalog_enabled(
     if let Ok(Some(m)) = store
         .get_model(provider_snake(target.provider), &target.native_model)
         .await
+        && !m.enabled
     {
-        if !m.enabled {
-            return Err(CoreError::InvalidRequest {
-                message: format!("model '{}' is disabled", target.native_model),
-            });
-        }
+        return Err(CoreError::InvalidRequest {
+            message: format!("model '{}' is disabled", target.native_model),
+        });
     }
     Ok(())
 }
 
-/// The snake_case string form of a [`ProviderId`] (matches its serde serialization).
-fn provider_snake(p: ProviderId) -> &'static str {
-    match p {
-        ProviderId::Openai => "openai",
-        ProviderId::Anthropic => "anthropic",
-        ProviderId::Openrouter => "openrouter",
-        ProviderId::Deepseek => "deepseek",
-    }
-}
-
-/// Clone `canonical` pinned to an explicit `(provider, model)` target for one upstream attempt
-/// (shared by the non-stream walk and the streaming handler).
-fn request_for_target(canonical: &CanonicalRequest, target: &RouteTarget) -> CanonicalRequest {
-    let mut req = canonical.clone();
-    req.model = ModelRef::Explicit {
-        provider: target.provider,
-        model: target.native_model.clone(),
-    };
-    req
-}
-
-/// Streaming request handler (`DESIGN.md` §10.5). Walks the route chain like the non-stream path,
-/// but **commits** to a target only once its first canonical event arrives: establishment faults
-/// (connection error, non-2xx) and immediate stream errors fall back to the next target, while any
-/// real content commits us for the remainder of the stream (a mid-stream upstream fault is surfaced
-/// as a terminal error event, not retried — re-sending already-streamed output would duplicate it).
+#[allow(clippy::too_many_arguments)]
 async fn stream_request(
     state: &AppState,
     outbound: Format,
@@ -606,63 +821,71 @@ async fn stream_request(
     limits: KeyLimits,
     rate_headers: RateHeaders,
     log_ctx: LogContext,
+    mut plugin_ctx: pb::RequestContext,
+    upstream_headers: HashMap<String, String>,
+    plugin_response_headers: HashMap<String, String>,
+    provider_key_override: Option<String>,
 ) -> Response {
     let key_id = log_ctx.virtual_key_id;
-    let policy = RetryPolicy::default();
     let mut last_err = CoreError::NotFound {
         message: "no upstream available for this model".into(),
     };
     for target in &chain {
-        let Some(client) = state.clients.get(&target.provider) else {
-            last_err = CoreError::NotFound {
-                message: format!(
-                    "no upstream client configured for provider {:?}",
-                    target.provider
-                ),
-            };
-            continue;
-        };
-        let try_req = request_for_target(canonical, target);
-        match client.stream(&try_req).await {
-            Ok(mut events) => match events.next().await {
-                Some(Ok(ev)) => {
-                    // Commit: the guard releases the concurrency slot when the stream completes or
-                    // the client disconnects (the body generator drops → guard drops).
-                    let guard =
-                        ReleaseGuard::new(state.stores.rate_limiter.clone(), key_id, limits);
-                    // Log the committed target; the logger captures terminal usage and writes one
-                    // request log at stream completion (§10.3 step 9).
-                    let mut ctx = log_ctx.clone();
-                    ctx.provider = provider_snake(target.provider).to_string();
-                    ctx.model = target.native_model.clone();
-                    let logger = StreamLogger::new(
-                        state.stores.logs.clone(),
-                        state.stores.models.clone(),
-                        state.metrics.clone(),
-                        ctx,
-                    );
-                    return sse_response(outbound, ev, events, guard, rate_headers, logger);
-                }
-                Some(Err(e)) if policy.should_retry(&e) => {
-                    last_err = e;
-                    continue;
-                }
-                Some(Err(e)) => {
-                    state
-                        .stores
-                        .rate_limiter
-                        .release(key_id, &limits, None)
-                        .await;
-                    return error_response(&e);
-                }
-                None => {
-                    last_err = CoreError::Stream {
-                        message: "upstream stream closed without emitting any events".into(),
-                    };
-                    continue;
-                }
-            },
-            Err(e) if policy.should_retry(&e) => {
+        match state
+            .providers
+            .execute_stream(
+                target,
+                canonical,
+                &upstream_headers,
+                provider_key_override.as_deref(),
+            )
+            .await
+        {
+            Ok(exec) => {
+                state
+                    .metrics
+                    .record_key_failover(provider_snake(target.provider), exec.rotations as u64);
+                let (ev, events) = exec.value;
+                plugin_ctx.provider = provider_snake(target.provider).to_string();
+                plugin_ctx.native_model = target.native_model.clone();
+                plugin_ctx.provider_key_id = exec.key_id;
+
+                let pipeline = match state.plugin_manager.open_stream_pipeline(&plugin_ctx).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        state
+                            .stores
+                            .rate_limiter
+                            .release(key_id, &limits, None)
+                            .await;
+                        state.plugin_manager.run_on_error(plugin_ctx, &e).await;
+                        return error_response(&e);
+                    }
+                };
+
+                let guard = ReleaseGuard::new(state.stores.rate_limiter.clone(), key_id, limits);
+                let mut ctx = log_ctx.clone();
+                ctx.provider = provider_snake(target.provider).to_string();
+                ctx.metrics_provider = target.effective_provider_name();
+                ctx.model = target.native_model.clone();
+                let logger = StreamLogger::new(
+                    state.stores.logs.clone(),
+                    state.stores.models.clone(),
+                    state.metrics.clone(),
+                    ctx,
+                );
+                return sse_response(
+                    outbound,
+                    ev,
+                    events,
+                    guard,
+                    rate_headers,
+                    logger,
+                    pipeline,
+                    plugin_response_headers,
+                );
+            }
+            Err(e) if classify_error(&e) != ErrorClass::ClientError => {
                 last_err = e;
                 continue;
             }
@@ -672,6 +895,7 @@ async fn stream_request(
                     .rate_limiter
                     .release(key_id, &limits, None)
                     .await;
+                state.plugin_manager.run_on_error(plugin_ctx, &e).await;
                 return error_response(&e);
             }
         }
@@ -681,12 +905,14 @@ async fn stream_request(
         .rate_limiter
         .release(key_id, &limits, None)
         .await;
+    state
+        .plugin_manager
+        .run_on_error(plugin_ctx, &last_err)
+        .await;
     error_response(&last_err)
 }
 
-/// Translate a canonical stream into an outbound SSE response (`DESIGN.md` §10.5): the first event
-/// plus every subsequent item is run through the format's [`StreamEncoder`] and flushed as soon as it
-/// arrives — no whole-response buffering.
+#[allow(clippy::too_many_arguments)]
 fn sse_response(
     outbound: Format,
     first: StreamEvent,
@@ -694,27 +920,70 @@ fn sse_response(
     guard: ReleaseGuard,
     rate_headers: RateHeaders,
     mut logger: StreamLogger,
+    mut pipeline: Option<StreamPipeline>,
+    extra_headers: HashMap<String, String>,
 ) -> Response {
+    use futures::StreamExt;
     let mut encoder = encoder_for(outbound);
-    logger.observe(&first);
     let body = Body::from_stream(async_stream::stream! {
-        // Hold the concurrency slot until the stream completes or the client disconnects (the
-        // generator drops → guard drops → RateLimiter::release).
         let _guard = guard;
-        for line in encoder.encode_event(&first) {
-            yield Ok::<String, std::io::Error>(line);
-        }
-        while let Some(item) = rest.next().await {
-            let ev = match item {
-                Ok(ev) => ev,
-                Err(e) => StreamEvent::Error { error: e },
-            };
-            logger.observe(&ev);
-            for line in encoder.encode_event(&ev) {
-                yield Ok::<String, std::io::Error>(line);
+        let mut aborted = false;
+
+        // First event
+        let first_out = match pipeline.as_mut() {
+            Some(p) => p.process_event(first).await,
+            None => StreamEventOutcome::Forward(first),
+        };
+        match first_out {
+            StreamEventOutcome::Forward(ev) => {
+                logger.observe(&ev);
+                for line in encoder.encode_event(&ev) {
+                    yield Ok::<String, std::io::Error>(line);
+                }
+            }
+            StreamEventOutcome::Drop => {}
+            StreamEventOutcome::Abort(err) => {
+                let ev = StreamEvent::Error { error: err };
+                logger.observe(&ev);
+                for line in encoder.encode_event(&ev) {
+                    yield Ok::<String, std::io::Error>(line);
+                }
+                aborted = true;
             }
         }
-        // §10.3 step 9: write the request log + captured terminal usage (fire-and-forget).
+
+        if !aborted {
+            while let Some(item) = rest.next().await {
+                let ev = match item {
+                    Ok(ev) => ev,
+                    Err(e) => StreamEvent::Error { error: e },
+                };
+                let outcome = match pipeline.as_mut() {
+                    Some(p) => p.process_event(ev).await,
+                    None => StreamEventOutcome::Forward(ev),
+                };
+                match outcome {
+                    StreamEventOutcome::Forward(e) => {
+                        logger.observe(&e);
+                        for line in encoder.encode_event(&e) {
+                            yield Ok::<String, std::io::Error>(line);
+                        }
+                    }
+                    StreamEventOutcome::Drop => {}
+                    StreamEventOutcome::Abort(err) => {
+                        let e = StreamEvent::Error { error: err };
+                        logger.observe(&e);
+                        for line in encoder.encode_event(&e) {
+                            yield Ok::<String, std::io::Error>(line);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(mut p) = pipeline {
+            p.close().await;
+        }
         logger.finish();
     });
     let mut resp = Response::new(body);
@@ -731,11 +1000,11 @@ fn sse_response(
         axum::http::header::CONNECTION,
         HeaderValue::from_static("keep-alive"),
     );
+    apply_extra_headers(headers, &extra_headers);
     apply_rate_headers(headers, &rate_headers);
     resp
 }
 
-/// The outbound format: the client's inbound format unless `X-Unillm-Response-Format` overrides.
 fn pick_outbound(inbound: Format, override_header: Option<&str>) -> Format {
     match override_header {
         Some("openai_chat") => Format::OpenaiChat,
@@ -744,7 +1013,6 @@ fn pick_outbound(inbound: Format, override_header: Option<&str>) -> Format {
     }
 }
 
-/// Map a [`CoreError`] onto an HTTP error response (`DESIGN.md` §15.1).
 pub(crate) fn error_response(e: &CoreError) -> Response {
     let status = StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = serde_json::json!({ "error": { "kind": e.kind(), "message": e.to_string() } });

@@ -1,28 +1,25 @@
-//! unillm-proxy entrypoint: load env config, open storage + seed a dev key, build per-provider
-//! backend clients, serve.
+//! unillm-proxy entrypoint: load env/file config, open storage + seed a dev key, load first-class
+//! Providers + multi-key pools + proto/gRPC plugins, serve.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use unillm_core::{Client as CoreClient, ProviderConfig};
+use clap::Parser;
+use unillm_plugin::PluginManager;
 use unillm_storage::{
-    InMemoryCache, InMemoryRateLimiter, KeyStore, LogStore, ModelStore, NewVirtualKey, RouteStore,
-    SqliteStore, hash_secret, key_prefix,
+    InMemoryCache, InMemoryRateLimiter, KeyStore, LogStore, ModelStore, NewVirtualKey, PluginStore,
+    ProviderKeyStore, ProviderStore, RouteStore, SqliteStore, hash_secret, key_prefix,
 };
 use uuid::Uuid;
 
-use clap::Parser;
-
+use unillm_proxy::admin::{row_to_plugin_config, row_to_provider_key_spec, row_to_provider_spec};
 use unillm_proxy::cli::{Cli, TopCmd};
 use unillm_proxy::config;
 use unillm_proxy::metrics::Metrics;
+use unillm_proxy::provider_pool::ProviderRegistry;
 use unillm_proxy::server::{AppState, Stores, build_app};
 
-/// Scopes granted to an env-seeded dev key (`DESIGN.md` §13.1).
 const SEED_SCOPES: &[&str] = &["data", "admin", "read-usage"];
 
-/// Initialize structured JSON logging to stdout (`DESIGN.md` §17). Level from `RUST_LOG` (default
-/// `info`).
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -48,17 +45,16 @@ async fn main() {
     }
 }
 
-/// The four storage trait objects the proxy wires into [`Stores`].
 type StoreArcs = (
     Arc<dyn KeyStore>,
     Arc<dyn RouteStore>,
     Arc<dyn ModelStore>,
     Arc<dyn LogStore>,
+    Arc<dyn ProviderStore>,
+    Arc<dyn ProviderKeyStore>,
+    Arc<dyn PluginStore>,
 );
 
-/// Open the storage backends for `database_url` (`DESIGN.md` §11.2): `postgres://` → `PostgresStore`
-/// (requires the `postgres` feature), else `SqliteStore`. Migrations apply unless `run_migrations`
-/// is false (`DESIGN.md` §21).
 async fn open_stores(url: &str, run_migrations: bool) -> Result<StoreArcs, String> {
     if url.starts_with("postgres") {
         open_postgres(url, run_migrations).await
@@ -76,7 +72,15 @@ async fn open_postgres(url: &str, run_migrations: bool) -> Result<StoreArcs, Str
     }
     .map_err(|e| e.to_string())?;
     let s = Arc::new(s);
-    Ok((s.clone(), s.clone(), s.clone(), s))
+    Ok((
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s,
+    ))
 }
 
 #[cfg(not(feature = "postgres"))]
@@ -95,14 +99,21 @@ async fn open_sqlite(url: &str, run_migrations: bool) -> Result<StoreArcs, Strin
     }
     .map_err(|e| e.to_string())?;
     let s = Arc::new(s);
-    Ok((s.clone(), s.clone(), s.clone(), s))
+    Ok((
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s.clone(),
+        s,
+    ))
 }
 
-/// Load config, open storage + seed a dev key, build per-provider backend clients, and serve.
 async fn serve() {
     let cfg = config::from_env();
 
-    let (keys, routes, models, logs) =
+    let (keys, routes, models, logs, providers_store, provider_keys, plugins) =
         match open_stores(&cfg.database_url, cfg.run_migrations).await {
             Ok(s) => s,
             Err(e) => {
@@ -111,8 +122,6 @@ async fn serve() {
             }
         };
 
-    // Dev bootstrap: seed a key from UNILLM_SEED_KEY so the data plane is callable before the admin
-    // REST API exists (M4.5). No-op if the key already exists.
     if let Some(secret) = &cfg.seed_key {
         let hash = hash_secret(secret, &cfg.key_pepper);
         if keys.find_by_hash(&hash).await.unwrap_or(None).is_none() {
@@ -138,21 +147,73 @@ async fn serve() {
         }
     }
 
-    let mut clients = HashMap::new();
-    for (provider, up) in &cfg.upstreams {
-        let mut pc = ProviderConfig::new(*provider, &up.api_key);
-        pc.base_url = up.base_url.clone();
-        match CoreClient::new(pc) {
-            Ok(c) => {
-                clients.insert(*provider, Arc::new(c));
-            }
-            Err(e) => {
-                tracing::warn!("could not build client for {provider:?}: {e}");
-            }
+    // 1) Load parent Providers (env/file first, then DB).
+    let providers = Arc::new(ProviderRegistry::new(cfg.cooldown));
+    for pspec in cfg.providers {
+        if let Err(e) = providers.upsert_provider(pspec).await {
+            tracing::warn!("could not register env/file provider: {e}");
         }
     }
-    if clients.is_empty() {
-        tracing::warn!("no upstream providers configured (set UNILLM_PROV_*_KEY env vars)");
+    match providers_store.list_providers().await {
+        Ok(rows) => {
+            for row in rows {
+                match row_to_provider_spec(&row) {
+                    Ok(pspec) => {
+                        if let Err(e) = providers.upsert_provider(pspec).await {
+                            tracing::warn!(name = %row.name, "could not register DB provider: {e}");
+                        }
+                    }
+                    Err(e) => tracing::warn!(name = %row.name, "skipping invalid DB provider: {e}"),
+                }
+            }
+        }
+        Err(e) => tracing::warn!("failed to load DB providers: {e}"),
+    }
+
+    // 2) Load child Keys (env/file first, then DB).
+    for spec in cfg.provider_keys {
+        if let Err(e) = providers.upsert_key(spec).await {
+            tracing::warn!("could not register env/file provider key: {e}");
+        }
+    }
+    match provider_keys.list_provider_keys(None).await {
+        Ok(rows) => {
+            for row in rows {
+                match row_to_provider_key_spec(&row, &providers).await {
+                    Ok(spec) => {
+                        if let Err(e) = providers.upsert_key(spec).await {
+                            tracing::warn!(name = %row.name, "could not register DB provider key: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(name = %row.name, "skipping invalid DB provider key: {e}");
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::warn!("failed to load DB provider keys: {e}"),
+    }
+    if !providers.has_any_enabled_key().await {
+        tracing::warn!(
+            "no enabled upstream provider keys configured (add a Provider + Key via /ui or /admin/providers)"
+        );
+    }
+
+    // 3) Load proto/gRPC plugins (env/file + DB).
+    let plugin_manager = Arc::new(PluginManager::new());
+    for pcfg in cfg.plugins {
+        plugin_manager.upsert_config(pcfg).await;
+    }
+    match plugins.list_plugins().await {
+        Ok(rows) => {
+            for row in rows {
+                match row_to_plugin_config(&row) {
+                    Ok(pcfg) => plugin_manager.upsert_config(pcfg).await,
+                    Err(e) => tracing::warn!(name = %row.name, "skipping invalid DB plugin: {e}"),
+                }
+            }
+        }
+        Err(e) => tracing::warn!("failed to load DB plugins: {e}"),
     }
 
     let stores = Stores {
@@ -160,17 +221,21 @@ async fn serve() {
         routes,
         models,
         logs,
+        providers_store,
+        provider_keys,
+        plugins,
         rate_limiter: Arc::new(InMemoryRateLimiter::new()),
         cache: Arc::new(InMemoryCache::new()),
     };
-    let state = AppState::new(
-        clients,
+    let state = AppState::with_providers_and_plugins(
+        providers,
+        plugin_manager,
         stores,
         cfg.key_pepper,
         cfg.admin_token,
         cfg.limits,
         cfg.cache,
-        Arc::new(Metrics::new()),
+        Arc::new(Metrics::with_config(cfg.metrics)),
     );
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(cfg.bind)

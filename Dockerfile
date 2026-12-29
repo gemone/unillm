@@ -13,18 +13,25 @@
 # Healthcheck hits the liveness endpoint; config is entirely via env (`DESIGN.md` §14.1).
 
 # --- build stage ---------------------------------------------------------------
-FROM rust:1.95 AS build
+FROM rust:1.99 AS build
+ARG TARGETARCH
 WORKDIR /app
+
+# protobuf-compiler is required by tonic-prost-build (unillm-plugin).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
 
 # Copy the workspace manifests + lock first for better layer caching, then the sources.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 
-# Release build of the proxy only. unillm-python is excluded from the workspace
-# (built separately by maturin), so plain cargo never needs libpython here.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
-    cargo build --release -p unillm-proxy && \
+# Release build of the proxy (with both SQLite + PostgreSQL support).
+# unillm-python is excluded from the workspace (built separately by maturin),
+# so plain cargo never needs libpython here.
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/app/target \
+    cargo build --release --locked -p unillm-proxy --features postgres && \
     cp target/release/unillm-proxy /usr/local/bin/unillm-proxy
 
 # --- runtime stage -------------------------------------------------------------

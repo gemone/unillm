@@ -11,14 +11,19 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use unillm_core::retry::RetryPolicy;
 use unillm_core::{Client as CoreClient, ProviderConfig, ProviderId};
+use unillm_plugin::{
+    FailureMode, PluginConfig, PluginHook, PluginManager, pb, serve_plugin_on_listener,
+};
 use unillm_proxy::config::RequestLimits;
 use unillm_proxy::metrics::Metrics;
 use unillm_proxy::middleware::cache::CacheConfig;
+use unillm_proxy::provider_pool::{CooldownConfig, ProviderKeySpec, ProviderRegistry};
 use unillm_proxy::server::{AppState, Stores, build_app};
 use unillm_storage::model::FallbackTarget;
 use unillm_storage::{
     InMemoryCache, InMemoryRateLimiter, KeyStore, LogStore, ModelStore, NewModel, NewRoute,
-    NewVirtualKey, RequestLog, RouteStore, SqliteStore,
+    NewVirtualKey, PluginStore, ProviderKeyStore, ProviderStore, RequestLog, RouteStore,
+    SqliteStore,
 };
 
 const PEPPER: &str = "test-pepper";
@@ -144,12 +149,18 @@ async fn start_proxy_with_cache(
     let keys: Arc<dyn KeyStore> = store.clone();
     let routes: Arc<dyn RouteStore> = store.clone();
     let models: Arc<dyn ModelStore> = store.clone();
-    let logs: Arc<dyn LogStore> = store;
+    let logs: Arc<dyn LogStore> = store.clone();
+    let providers_store: Arc<dyn ProviderStore> = store.clone();
+    let provider_keys: Arc<dyn ProviderKeyStore> = store.clone();
+    let plugins: Arc<dyn PluginStore> = store.clone();
     let stores = Stores {
         keys,
         routes,
         models,
         logs,
+        providers_store,
+        provider_keys,
+        plugins,
         rate_limiter: Arc::new(InMemoryRateLimiter::new()),
         cache: Arc::new(InMemoryCache::new()),
     };
@@ -2409,4 +2420,1396 @@ async fn cache_hit_respects_disabled_model() {
         400,
         "disabled model should not be served from cache"
     );
+}
+
+// =============================================================================
+// Multi-key provider pool (Bifrost-inspired) + Proto/gRPC plugins (agentgateway-inspired)
+// =============================================================================
+
+async fn start_proxy_full(
+    providers: Arc<ProviderRegistry>,
+    plugin_manager: Arc<PluginManager>,
+    store: Arc<SqliteStore>,
+    admin_token: Option<String>,
+) -> String {
+    let stores = Stores {
+        keys: store.clone(),
+        routes: store.clone(),
+        models: store.clone(),
+        logs: store.clone(),
+        providers_store: store.clone(),
+        provider_keys: store.clone(),
+        plugins: store.clone(),
+        rate_limiter: Arc::new(InMemoryRateLimiter::new()),
+        cache: Arc::new(InMemoryCache::new()),
+    };
+    let app = build_app(AppState::with_providers_and_plugins(
+        providers,
+        plugin_manager,
+        stores,
+        PEPPER.into(),
+        admin_token,
+        default_limits(),
+        CacheConfig::disabled(),
+        Arc::new(Metrics::new()),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn cc_ok_body(text: &str) -> Value {
+    json!({
+        "id": "chatcmpl-pool",
+        "object": "chat.completion",
+        "model": "gpt-4o",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": text },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+    })
+}
+
+fn pool_key(
+    id: &str,
+    name: &str,
+    provider: ProviderId,
+    secret: &str,
+    base_url: &str,
+    weight: f64,
+) -> ProviderKeySpec {
+    ProviderKeySpec {
+        id: id.into(),
+        name: name.into(),
+        provider_name: unillm_proxy::provider_pool::provider_snake(provider).to_string(),
+        provider,
+        api_key: secret.into(),
+        base_url: Some(base_url.into()),
+        models: vec![],
+        weight,
+        extra_headers: HashMap::new(),
+        enabled: true,
+        source: "test".into(),
+    }
+}
+
+#[tokio::test]
+async fn multi_key_429_rotates_and_cools_down_failing_key() {
+    let server = MockServer::start().await;
+    // key-1 always returns 429 with Retry-After: 60
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer sk-key-1",
+        ))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "60")
+                .set_body_json(json!({"error": {"message": "rate limited"}})),
+        )
+        .mount(&server)
+        .await;
+    // key-2 succeeds
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer sk-key-2",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("from-key-2")))
+        .mount(&server)
+        .await;
+
+    let providers = Arc::new(ProviderRegistry::new(CooldownConfig {
+        rate_limit_cooldown: std::time::Duration::from_secs(60),
+        max_transient_retries: 0,
+        ..CooldownConfig::default()
+    }));
+    // key-1 has much higher weight so it's likely picked first; key-2 is backup (weight 0.0!)
+    providers
+        .upsert_key(pool_key(
+            "k1",
+            "primary",
+            ProviderId::Openai,
+            "sk-key-1",
+            &server.uri(),
+            1.0,
+        ))
+        .await
+        .unwrap();
+    providers
+        .upsert_key(pool_key(
+            "k2",
+            "backup",
+            ProviderId::Openai,
+            "sk-key-2",
+            &server.uri(),
+            0.0,
+        ))
+        .await
+        .unwrap();
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy_full(
+        providers.clone(),
+        Arc::new(PluginManager::new()),
+        store,
+        Some("adm".into()),
+    )
+    .await;
+
+    // First call hits k1 (429), immediately rotates to zero-weight backup k2 (200).
+    let r1 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(b1["choices"][0]["message"]["content"], "from-key-2");
+
+    // Verify k1 circuit is now open with cooldown remaining.
+    let health = providers.list_health(Some("openai")).await;
+    let k1h = health.iter().find(|h| h.id == "k1").unwrap();
+    assert_eq!(k1h.circuit_state, "open");
+    assert!(k1h.cooldown_remaining_secs.is_some());
+
+    // Second call skips cooled-down k1 entirely (still only 1 request hit k1).
+    let r2 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi2"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    let received = server.received_requests().await.unwrap();
+    let k1_hits = received
+        .iter()
+        .filter(|req| {
+            req.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                == Some("Bearer sk-key-1")
+        })
+        .count();
+    let k2_hits = received
+        .iter()
+        .filter(|req| {
+            req.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                == Some("Bearer sk-key-2")
+        })
+        .count();
+    assert_eq!(
+        k1_hits, 1,
+        "cooled-down key must not be retried on second request"
+    );
+    assert_eq!(k2_hits, 2);
+
+    // Reset health via admin API.
+    let rst = http()
+        .post(format!("{url}/admin/provider-keys/k1/reset-health"))
+        .header("authorization", "Bearer adm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rst.status(), 200);
+    let health2 = providers.list_health(Some("openai")).await;
+    assert_eq!(
+        health2.iter().find(|h| h.id == "k1").unwrap().circuit_state,
+        "closed"
+    );
+}
+
+#[tokio::test]
+async fn multi_key_weighted_distribution_uses_multiple_keys() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("ok")))
+        .mount(&server)
+        .await;
+
+    let providers = Arc::new(ProviderRegistry::new(CooldownConfig::default()));
+    providers
+        .upsert_key(pool_key(
+            "k1",
+            "a",
+            ProviderId::Openai,
+            "sk-pool-a",
+            &server.uri(),
+            0.5,
+        ))
+        .await
+        .unwrap();
+    providers
+        .upsert_key(pool_key(
+            "k2",
+            "b",
+            ProviderId::Openai,
+            "sk-pool-b",
+            &server.uri(),
+            0.5,
+        ))
+        .await
+        .unwrap();
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy_full(providers, Arc::new(PluginManager::new()), store, None).await;
+
+    for i in 0..20 {
+        let r = http()
+            .post(format!("{url}/v1/chat/completions"))
+            .header("authorization", format!("Bearer {secret}"))
+            .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": format!("m{i}")}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    let received = server.received_requests().await.unwrap();
+    let a_hits = received
+        .iter()
+        .filter(|req| {
+            req.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                == Some("Bearer sk-pool-a")
+        })
+        .count();
+    let b_hits = received
+        .iter()
+        .filter(|req| {
+            req.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                == Some("Bearer sk-pool-b")
+        })
+        .count();
+    assert!(
+        a_hits > 0 && b_hits > 0,
+        "expected both keys to receive traffic: a={a_hits}, b={b_hits}"
+    );
+}
+
+#[tokio::test]
+async fn multi_key_stream_failover_rotates_on_429() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::header("authorization", "Bearer sk-s1"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({"error": {"message": "rl"}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::header("authorization", "Bearer sk-s2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(CC_SSE.as_bytes(), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let providers = Arc::new(ProviderRegistry::new(CooldownConfig::default()));
+    providers
+        .upsert_key(pool_key(
+            "s1",
+            "bad",
+            ProviderId::Openai,
+            "sk-s1",
+            &server.uri(),
+            1.0,
+        ))
+        .await
+        .unwrap();
+    providers
+        .upsert_key(pool_key(
+            "s2",
+            "good",
+            ProviderId::Openai,
+            "sk-s2",
+            &server.uri(),
+            0.0,
+        ))
+        .await
+        .unwrap();
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy_full(providers, Arc::new(PluginManager::new()), store, None).await;
+
+    let resp = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("Hel") && body.contains("lo"),
+        "unexpected SSE body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn multi_key_all_exhausted_falls_back_to_next_provider() {
+    let openai_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({"error": {"message": "bad key"}})),
+        )
+        .mount(&openai_srv)
+        .await;
+    let anthropic_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_fb",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "from-anthropic"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 3}
+        })))
+        .mount(&anthropic_srv)
+        .await;
+
+    let providers = Arc::new(ProviderRegistry::new(CooldownConfig::default()));
+    providers
+        .upsert_key(pool_key(
+            "oa1",
+            "oa",
+            ProviderId::Openai,
+            "sk-bad",
+            &openai_srv.uri(),
+            1.0,
+        ))
+        .await
+        .unwrap();
+    providers
+        .upsert_key(pool_key(
+            "an1",
+            "an",
+            ProviderId::Anthropic,
+            "sk-good",
+            &anthropic_srv.uri(),
+            1.0,
+        ))
+        .await
+        .unwrap();
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(
+        &store,
+        "smart",
+        "openai",
+        "gpt-4o",
+        vec![FallbackTarget {
+            provider: "anthropic".into(),
+            native_model: "claude-sonnet-4-6".into(),
+        }],
+    )
+    .await;
+    let url = start_proxy_full(providers, Arc::new(PluginManager::new()), store, None).await;
+
+    let r = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "smart", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["choices"][0]["message"]["content"], "from-anthropic");
+}
+
+#[tokio::test]
+async fn admin_provider_keys_crud_masks_secret_and_hot_reloads() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer sk-hot-secret-9999",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("hot-ok")))
+        .mount(&server)
+        .await;
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy_full(
+        Arc::new(ProviderRegistry::default()),
+        Arc::new(PluginManager::new()),
+        store,
+        Some("adm".into()),
+    )
+    .await;
+
+    // Create provider key via admin API.
+    let create = http()
+        .post(format!("{url}/admin/provider-keys"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "provider": "openai",
+            "name": "hot-key",
+            "api_key": "sk-hot-secret-9999",
+            "base_url": server.uri(),
+            "weight": 1.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), 201);
+    let created: Value = create.json().await.unwrap();
+    let created_str = created.to_string();
+    assert!(
+        !created_str.contains("sk-hot-secret-9999"),
+        "secret must be masked"
+    );
+    assert_eq!(created["key_masked"], "sk-h...9999");
+    let pk_id = created["id"].as_str().unwrap().to_string();
+
+    // Immediately callable on data plane (hot-reloaded).
+    let r = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // Invalid weight rejected with 400.
+    let bad = http()
+        .post(format!("{url}/admin/provider-keys"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "provider": "openai",
+            "name": "neg",
+            "api_key": "sk-x",
+            "weight": -1.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Delete removes it from pool.
+    let del = http()
+        .delete(format!("{url}/admin/provider-keys/{pk_id}"))
+        .header("authorization", "Bearer adm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 204);
+}
+
+struct ProxyTestGrpcPlugin;
+
+#[tonic::async_trait]
+impl pb::plugin_service_server::PluginService for ProxyTestGrpcPlugin {
+    type OnStreamEventStream =
+        futures::stream::BoxStream<'static, Result<pb::StreamHookDecision, tonic::Status>>;
+
+    async fn get_metadata(
+        &self,
+        _req: tonic::Request<pb::PluginMetadataRequest>,
+    ) -> Result<tonic::Response<pb::PluginMetadataResponse>, tonic::Status> {
+        Ok(tonic::Response::new(pb::PluginMetadataResponse {
+            name: "proxy-test".into(),
+            version: "0.1.0".into(),
+            description: "integration test plugin".into(),
+            supported_hooks: vec![
+                pb::HookPhase::OnRequest as i32,
+                pb::HookPhase::OnResponse as i32,
+                pb::HookPhase::OnStreamEvent as i32,
+            ],
+        }))
+    }
+
+    async fn on_request(
+        &self,
+        req: tonic::Request<pb::RequestHookInput>,
+    ) -> Result<tonic::Response<pb::RequestHookDecision>, tonic::Status> {
+        let input = req.into_inner();
+        let text = input
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.contains("BLOCK_ME") {
+            return Ok(tonic::Response::new(pb::RequestHookDecision {
+                action: Some(pb::request_hook_decision::Action::Reject(
+                    pb::RejectAction {
+                        status_code: 403,
+                        error_kind: "guardrail_blocked".into(),
+                        message: "blocked by proto plugin".into(),
+                        response_headers: HashMap::from([("x-plugin-blocked".into(), "1".into())]),
+                    },
+                )),
+            }));
+        }
+        if text.contains("IMMEDIATE_ME") {
+            let canned = unillm_core::Response {
+                id: "imm-proxy".into(),
+                model: input.model,
+                provider: ProviderId::Openai,
+                output: vec![unillm_core::Item::Message {
+                    role: unillm_core::Role::Assistant,
+                    content: unillm_core::Content::Text("from-plugin-immediate".into()),
+                }],
+                stop_reason: unillm_core::StopReason::EndTurn,
+                usage: unillm_core::Usage::zero(),
+            };
+            return Ok(tonic::Response::new(pb::RequestHookDecision {
+                action: Some(pb::request_hook_decision::Action::Immediate(
+                    pb::ImmediateResponseAction {
+                        canonical_response_json: serde_json::to_vec(&canned).unwrap(),
+                        response_headers: HashMap::from([(
+                            "x-plugin-immediate".into(),
+                            "1".into(),
+                        )]),
+                        metadata_mutations: HashMap::new(),
+                    },
+                )),
+            }));
+        }
+        Ok(tonic::Response::new(pb::RequestHookDecision {
+            action: Some(pb::request_hook_decision::Action::Mutate(
+                pb::MutateRequestAction {
+                    canonical_request_json: None,
+                    model_override: None,
+                    instructions_override: Some("plugin-injected-system".into()),
+                    provider_key_override: Some("pinned-key".into()),
+                    metadata_mutations: HashMap::new(),
+                    upstream_header_mutations: HashMap::from([(
+                        "x-from-plugin".into(),
+                        "hello".into(),
+                    )]),
+                },
+            )),
+        }))
+    }
+
+    async fn on_response(
+        &self,
+        req: tonic::Request<pb::ResponseHookInput>,
+    ) -> Result<tonic::Response<pb::ResponseHookDecision>, tonic::Status> {
+        let input = req.into_inner();
+        let mut resp: unillm_core::Response =
+            serde_json::from_slice(&input.canonical_response_json).unwrap();
+        for item in &mut resp.output {
+            if let unillm_core::Item::Message {
+                content: unillm_core::Content::Text(t),
+                ..
+            } = item
+            {
+                *t = t.replace("SECRET", "[REDACTED]");
+            }
+        }
+        Ok(tonic::Response::new(pb::ResponseHookDecision {
+            action: Some(pb::response_hook_decision::Action::Mutate(
+                pb::MutateResponseAction {
+                    canonical_response_json: Some(serde_json::to_vec(&resp).unwrap()),
+                    response_headers: HashMap::from([(
+                        "x-plugin-response".into(),
+                        "mutated".into(),
+                    )]),
+                    metadata_mutations: HashMap::new(),
+                },
+            )),
+        }))
+    }
+
+    async fn on_stream_event(
+        &self,
+        req: tonic::Request<tonic::Streaming<pb::StreamHookInput>>,
+    ) -> Result<tonic::Response<Self::OnStreamEventStream>, tonic::Status> {
+        let mut inbound = req.into_inner();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Ok(Some(ev)) = inbound.message().await {
+                let dec = if let Some(d) = ev.text_delta {
+                    if d.contains("BAD_TOK") {
+                        pb::StreamHookDecision {
+                            sequence: ev.sequence,
+                            action: Some(pb::stream_hook_decision::Action::Abort(
+                                pb::AbortStreamAction {
+                                    error_kind: "stream_blocked".into(),
+                                    message: "aborted by plugin".into(),
+                                },
+                            )),
+                        }
+                    } else {
+                        pb::StreamHookDecision {
+                            sequence: ev.sequence,
+                            action: Some(pb::stream_hook_decision::Action::Mutate(
+                                pb::MutateStreamEventAction {
+                                    canonical_event_json: None,
+                                    text_delta_override: Some(d.to_uppercase()),
+                                    reasoning_delta_override: None,
+                                },
+                            )),
+                        }
+                    }
+                } else {
+                    pb::StreamHookDecision {
+                        sequence: ev.sequence,
+                        action: Some(pb::stream_hook_decision::Action::Pass(
+                            pb::PassAction::default(),
+                        )),
+                    }
+                };
+                if tx.send(Ok(dec)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let out = futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(tonic::Response::new(Box::pin(out)))
+    }
+
+    async fn on_error(
+        &self,
+        _req: tonic::Request<pb::ErrorHookInput>,
+    ) -> Result<tonic::Response<pb::ErrorHookDecision>, tonic::Status> {
+        Ok(tonic::Response::new(pb::ErrorHookDecision::default()))
+    }
+}
+
+#[tokio::test]
+async fn grpc_proto_plugin_end_to_end_proxy_hooks() {
+    // Start upstream wiremock.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer sk-pinned",
+        ))
+        .and(wiremock::matchers::header("x-from-plugin", "hello"))
+        .and(body_string_contains("plugin-injected-system"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("reply with SECRET")))
+        .mount(&server)
+        .await;
+
+    // Start gRPC plugin server.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_plugin_on_listener(listener, ProxyTestGrpcPlugin).await;
+    });
+
+    let providers = Arc::new(ProviderRegistry::new(CooldownConfig::default()));
+    providers
+        .upsert_key(pool_key(
+            "default-k",
+            "default-key",
+            ProviderId::Openai,
+            "sk-default",
+            &server.uri(),
+            1.0,
+        ))
+        .await
+        .unwrap();
+    providers
+        .upsert_key(pool_key(
+            "pinned-k",
+            "pinned-key",
+            ProviderId::Openai,
+            "sk-pinned",
+            &server.uri(),
+            0.0,
+        ))
+        .await
+        .unwrap();
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy_full(
+        providers,
+        Arc::new(PluginManager::new()),
+        store,
+        Some("adm".into()),
+    )
+    .await;
+
+    // Register plugin via admin API (tests hot-reload too!).
+    let reg = http()
+        .post(format!("{url}/admin/plugins"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "name": "test-guardrail",
+            "endpoint": format!("http://{plugin_addr}"),
+            "enabled": true,
+            "priority": 1,
+            "timeout_ms": 3000,
+            "failure_mode": "fail_closed",
+            "hooks": ["on_request", "on_response", "on_stream_event"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 200);
+
+    // 1) Request mutation + provider_key_override + upstream header + response redaction.
+    let r1 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.headers().get("x-plugin-response").unwrap(), "mutated");
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(
+        b1["choices"][0]["message"]["content"],
+        "reply with [REDACTED]"
+    );
+
+    // 2) Reject (403).
+    let r2 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "BLOCK_ME"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 403);
+    assert_eq!(r2.headers().get("x-plugin-blocked").unwrap(), "1");
+
+    // 3) Immediate short-circuit (upstream NOT called again).
+    let before = server.received_requests().await.unwrap().len();
+    let r3 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(
+            &json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "IMMEDIATE_ME"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 200);
+    assert_eq!(r3.headers().get("x-plugin-immediate").unwrap(), "1");
+    let b3: Value = r3.json().await.unwrap();
+    assert_eq!(
+        b3["choices"][0]["message"]["content"],
+        "from-plugin-immediate"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn grpc_proto_plugin_stream_mutate_and_abort() {
+    let server = MockServer::start().await;
+    let sse_body = concat!(
+        "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"BAD_TOK\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"never\"},\"finish_reason\":null}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse_body.as_bytes(), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_plugin_on_listener(listener, ProxyTestGrpcPlugin).await;
+    });
+
+    let providers = Arc::new(ProviderRegistry::new(CooldownConfig::default()));
+    providers
+        .upsert_key(pool_key(
+            "k1",
+            "k",
+            ProviderId::Openai,
+            "sk-1",
+            &server.uri(),
+            1.0,
+        ))
+        .await
+        .unwrap();
+    let pm = Arc::new(PluginManager::new());
+    pm.upsert_config(PluginConfig {
+        id: "sp1".into(),
+        name: "stream-guard".into(),
+        endpoint: format!("http://{plugin_addr}"),
+        enabled: true,
+        priority: 1,
+        timeout_ms: 3000,
+        failure_mode: FailureMode::FailClosed,
+        hooks: vec![PluginHook::OnStreamEvent],
+        model_filter: vec![],
+        config: json!({}),
+    })
+    .await;
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy_full(providers, pm, store, None).await;
+
+    let r = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains("HEL"),
+        "expected mutated uppercase delta: {body}"
+    );
+    assert!(
+        body.contains("[DONE]"),
+        "expected graceful CC termination after abort: {body}"
+    );
+    assert!(
+        !body.contains("BAD_TOK") && !body.contains("never"),
+        "stream must stop at aborted event: {body}"
+    );
+
+    // On canonical /unillm/v1/responses format, the abort error message is surfaced verbatim.
+    let r_canon = http()
+        .post(format!("{url}/unillm/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "gpt-4o",
+            "stream": true,
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_canon.status(), 200);
+    let body_canon = r_canon.text().await.unwrap();
+    assert!(
+        body_canon.contains("HEL") && body_canon.contains("stream_blocked"),
+        "expected canonical abort error event: {body_canon}"
+    );
+    assert!(
+        !body_canon.contains("never"),
+        "canonical stream must stop after abort: {body_canon}"
+    );
+}
+
+#[tokio::test]
+async fn grpc_plugin_fail_open_vs_fail_closed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("upstream-ok")))
+        .mount(&server)
+        .await;
+
+    let providers = Arc::new(ProviderRegistry::new(CooldownConfig::default()));
+    providers
+        .upsert_key(pool_key(
+            "k1",
+            "k",
+            ProviderId::Openai,
+            "sk-1",
+            &server.uri(),
+            1.0,
+        ))
+        .await
+        .unwrap();
+    let pm = Arc::new(PluginManager::new());
+    // Unreachable port
+    pm.upsert_config(PluginConfig {
+        id: "fo".into(),
+        name: "down-open".into(),
+        endpoint: "http://127.0.0.1:1".into(),
+        enabled: true,
+        priority: 1,
+        timeout_ms: 200,
+        failure_mode: FailureMode::FailOpen,
+        hooks: vec![PluginHook::OnRequest],
+        model_filter: vec![],
+        config: json!({}),
+    })
+    .await;
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy_full(providers, pm.clone(), store, None).await;
+
+    // FailOpen succeeds even though plugin is unreachable.
+    let r1 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // Switch to FailClosed -> request must fail.
+    pm.upsert_config(PluginConfig {
+        id: "fo".into(),
+        name: "down-closed".into(),
+        endpoint: "http://127.0.0.1:1".into(),
+        enabled: true,
+        priority: 1,
+        timeout_ms: 200,
+        failure_mode: FailureMode::FailClosed,
+        hooks: vec![PluginHook::OnRequest],
+        model_filter: vec![],
+        config: json!({}),
+    })
+    .await;
+    let r2 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 500);
+}
+
+#[tokio::test]
+async fn web_ui_assets_are_served() {
+    let store = mem_store().await;
+    let url = start_proxy_full(
+        Arc::new(ProviderRegistry::default()),
+        Arc::new(PluginManager::new()),
+        store,
+        Some("adm".into()),
+    )
+    .await;
+
+    // Root redirects to /ui.
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let root = no_redirect.get(format!("{url}/")).send().await.unwrap();
+    assert!(root.status().is_redirection());
+    assert_eq!(root.headers().get("location").unwrap(), "/ui");
+
+    let html = http().get(format!("{url}/ui")).send().await.unwrap();
+    assert_eq!(html.status(), 200);
+    assert!(
+        html.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/html")
+    );
+    assert!(html.text().await.unwrap().contains("unillm Console"));
+
+    let css = http()
+        .get(format!("{url}/ui/styles.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(css.status(), 200);
+    assert!(
+        css.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/css")
+    );
+
+    let js = http().get(format!("{url}/ui/app.js")).send().await.unwrap();
+    assert_eq!(js.status(), 200);
+    assert!(
+        js.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+}
+
+#[tokio::test]
+async fn admin_plugins_runtime_lists_registered_plugins() {
+    let pm = Arc::new(PluginManager::new());
+    pm.upsert_config(PluginConfig {
+        id: "env-demo".into(),
+        name: "demo-runtime".into(),
+        endpoint: "http://127.0.0.1:50051".into(),
+        enabled: true,
+        priority: 5,
+        timeout_ms: 2000,
+        failure_mode: FailureMode::FailOpen,
+        hooks: vec![PluginHook::OnRequest],
+        model_filter: vec!["*".into()],
+        config: json!({}),
+    })
+    .await;
+
+    let store = mem_store().await;
+    let url = start_proxy_full(
+        Arc::new(ProviderRegistry::default()),
+        pm,
+        store,
+        Some("adm".into()),
+    )
+    .await;
+
+    // Requires admin auth.
+    let unauth = http()
+        .get(format!("{url}/admin/plugins/runtime"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Authorized call returns runtime plugins.
+    let resp = http()
+        .get(format!("{url}/admin/plugins/runtime"))
+        .header("authorization", "Bearer adm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let list: Value = resp.json().await.unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "demo-runtime");
+}
+
+#[tokio::test]
+async fn admin_providers_hierarchy_custom_provider_with_multiple_keys() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::header("authorization", "Bearer sk-p1"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({"error": {"message": "rl"}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::header("authorization", "Bearer sk-p2"))
+        .and(wiremock::matchers::header("x-prov-shared", "yes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("from-custom-prov")))
+        .mount(&server)
+        .await;
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    let url = start_proxy_full(
+        Arc::new(ProviderRegistry::default()),
+        Arc::new(PluginManager::new()),
+        store,
+        Some("adm".into()),
+    )
+    .await;
+
+    // 1) Create a custom named Provider owning shared base_url + default_headers + initial key.
+    let create_p = http()
+        .post(format!("{url}/admin/providers"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "name": "local-qwen",
+            "provider_type": "openai",
+            "base_url": server.uri(),
+            "default_headers": { "x-prov-shared": "yes" },
+            "max_retries": 1,
+            "keys": [{ "name": "k1", "api_key": "sk-p1", "weight": 1.0 }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_p.status(), 200);
+    let pv: Value = create_p.json().await.unwrap();
+    assert_eq!(pv["name"], "local-qwen");
+    assert_eq!(pv["keys"].as_array().unwrap().len(), 1);
+    assert!(
+        !pv.to_string().contains("sk-p1"),
+        "key secret must be masked"
+    );
+
+    // 2) Add a second key under local-qwen WITHOUT repeating base_url or headers (inherits!).
+    let add_k2 = http()
+        .post(format!("{url}/admin/providers/local-qwen/keys"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({ "name": "k2", "api_key": "sk-p2", "weight": 0.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_k2.status(), 201);
+
+    // 3) Route alias to custom provider "local-qwen".
+    let rt = http()
+        .post(format!("{url}/admin/routes"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "alias": "qwen-custom",
+            "provider": "local-qwen",
+            "native_model": "qwen4-35b-a3b"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rt.status(), 200);
+
+    // 4) Call succeeds via failover k1 (429) -> k2 (200), inheriting base_url & x-prov-shared!
+    let r1 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "qwen-custom",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(b1["choices"][0]["message"]["content"], "from-custom-prov");
+
+    // 5) Disabling the parent provider blocks traffic immediately (503).
+    let dis = http()
+        .patch(format!("{url}/admin/providers/local-qwen"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dis.status(), 200);
+    let r2 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "qwen-custom",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 503);
+
+    // 6) Delete provider cascades to its nested keys.
+    let del = http()
+        .delete(format!("{url}/admin/providers/local-qwen"))
+        .header("authorization", "Bearer adm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 204);
+    let list: Value = http()
+        .get(format!("{url}/admin/providers"))
+        .header("authorization", "Bearer adm")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn metrics_token_rate_model_usage_and_runtime_config() {
+    let upstream = MockServer::start().await;
+    // Non-stream response
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::body_string_contains("nonstream"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "m1", "model": "gpt-4o", "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10}
+        })))
+        .mount(&upstream)
+        .await;
+    // Streaming response with delta + usage chunk
+    let sse_body = concat!(
+        "data: {\"id\":\"s1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"s1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":25}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::body_string_contains("\"stream\":true"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&upstream)
+        .await;
+
+    let mut clients = HashMap::new();
+    clients.insert(
+        ProviderId::Openai,
+        client_for(ProviderId::Openai, upstream.uri()),
+    );
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    let key_prefix = unillm_storage::key_prefix(&secret);
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy(clients, store, Some("adm".into()), default_limits()).await;
+
+    // 1) Non-stream request
+    let r1 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "stream": false, "messages": [{"role": "user", "content": "nonstream"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // 2) Streaming request (consume full body so StreamLogger::finish runs)
+    let r2 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let _ = r2.text().await.unwrap();
+
+    // 3) Check Prometheus exposition for model usage + token rate + TTFT
+    let body = http()
+        .get(format!("{url}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains(
+        "unillm_model_calls_total{provider=\"openai\",model=\"gpt-4o\",status=\"200\",stream=\"false\"} 1"
+    ));
+    assert!(body.contains(
+        "unillm_model_calls_total{provider=\"openai\",model=\"gpt-4o\",status=\"200\",stream=\"true\"} 1"
+    ));
+    assert!(body.contains(
+        "unillm_model_tokens_total{provider=\"openai\",model=\"gpt-4o\",kind=\"total\"} 70"
+    ));
+    assert!(body.contains(
+        "unillm_token_rate_per_second{provider=\"openai\",model=\"gpt-4o\",kind=\"total\"}"
+    ));
+    assert!(body.contains(
+        "unillm_token_rate_per_minute{provider=\"openai\",model=\"gpt-4o\",kind=\"total\"}"
+    ));
+    assert!(body.contains(
+        "unillm_tokens_per_second_count{provider=\"openai\",model=\"gpt-4o\",kind=\"output\"} 2"
+    ));
+    assert!(body.contains(
+        "unillm_last_tokens_per_second{provider=\"openai\",model=\"gpt-4o\",kind=\"output\"}"
+    ));
+    assert!(body.contains(
+        "unillm_time_to_first_token_seconds_count{provider=\"openai\",model=\"gpt-4o\"} 1"
+    ));
+
+    // 4) Check JSON summary endpoint
+    let summary: Value = http()
+        .get(format!("{url}/admin/metrics/summary"))
+        .header("authorization", "Bearer adm")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = summary["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "gpt-4o")
+        .expect("gpt-4o summary row");
+    assert_eq!(row["calls"], 2);
+    assert_eq!(row["stream_calls"], 1);
+    assert_eq!(row["total_tokens"], 70);
+    assert!(row["total_tokens_per_second"].as_f64().unwrap() > 0.0);
+
+    // 5) Hot-update config via PATCH /admin/metrics/config
+    let patched: Value = http()
+        .patch(format!("{url}/admin/metrics/config"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "prefix": "customgw",
+            "token_rate_enabled": false,
+            "include_key_label": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["prefix"], "customgw");
+    assert_eq!(patched["token_rate_enabled"], false);
+    assert_eq!(patched["include_key_label"], true);
+
+    // Trigger one request with key_prefix enabled
+    let r3 = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"model": "gpt-4o", "stream": false, "messages": [{"role": "user", "content": "nonstream"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 200);
+
+    let custom_body = http()
+        .get(format!("{url}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(custom_body.contains(&format!(
+        "customgw_model_calls_total{{provider=\"openai\",model=\"gpt-4o\",status=\"200\",stream=\"false\",key_prefix=\"{key_prefix}\"}} 1"
+    )));
+    assert!(!custom_body.contains("customgw_token_rate_per_second"));
+
+    // 6) Disabling metrics returns 404 on /metrics
+    let dis = http()
+        .patch(format!("{url}/admin/metrics/config"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dis.status(), 200);
+    let m_off = http().get(format!("{url}/metrics")).send().await.unwrap();
+    assert_eq!(m_off.status(), 404);
 }

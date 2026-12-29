@@ -1,77 +1,248 @@
 name: release
 
-# Publish the Python SDK wheels to PyPI, build + push the proxy container image to
-# ghcr.io, and cut a GitHub release on every `v*` tag (`DESIGN.md` §20, §21).
+# Build multi-platform release binaries (Linux amd64/arm64, macOS arm64/x86_64,
+# Windows x86_64), multi-arch Docker images (linux/amd64, linux/arm64) on GHCR,
+# and publish a GitHub Release with SHA256SUMS.txt.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version tag label (e.g. v0.1.0-rc.1)"
+        required: false
+        default: "v0.0.0-dryrun"
+        type: string
+      publish_docker:
+        description: "Push multi-arch Docker image to ghcr.io"
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "Create GitHub Release with uploaded assets"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  python-wheels:
-    name: build & publish wheels
+  binaries:
+    name: binary (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            ext: ""
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            ext: ""
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            ext: ""
+          - name: macos-x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            ext: ""
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            ext: ".exe"
     steps:
       - uses: actions/checkout@v4
+
+      - name: resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ inputs.tag || 'v0.0.0-dryrun' }}" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.95.0"
+          toolchain: "1.99.1"
+          targets: ${{ matrix.target }}
+
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-      - run: pip install -U maturin
-      - name: build wheels (matrix)
-        run: maturin build --release --interpreter python${{ matrix.python }}
-      - name: upload wheels
+          key: release-${{ matrix.name }}
+
+      - name: install protoc (linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: install protoc (macos)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      - name: install protoc (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install protoc -y --no-progress
+
+      - name: build unillm-proxy (postgres) & example plugin
+        shell: bash
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" -p unillm-proxy --features postgres
+          cargo build --release --locked --target "${{ matrix.target }}" -p unillm-plugin --example unillm_example_plugin
+
+      - name: package archive (unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          STAGE="unillm-${{ steps.meta.outputs.tag }}-${{ matrix.name }}"
+          mkdir -p "dist/${STAGE}/examples"
+          cp "target/${{ matrix.target }}/release/unillm-proxy" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/examples/unillm_example_plugin" "dist/${STAGE}/"
+          cp -r examples/plugins "dist/${STAGE}/examples/plugins"
+          cp .env.example README.md "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: package archive (windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $stage = "unillm-${{ steps.meta.outputs.tag }}-${{ matrix.name }}"
+          $stageDir = "dist/$stage"
+          New-Item -ItemType Directory -Force -Path "$stageDir/examples" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/unillm-proxy.exe" "$stageDir/"
+          Copy-Item "target/${{ matrix.target }}/release/examples/unillm_example_plugin.exe" "$stageDir/"
+          Copy-Item -Recurse "examples/plugins" "$stageDir/examples/plugins"
+          Copy-Item ".env.example", "README.md" "$stageDir/"
+          Compress-Archive -Path $stageDir -DestinationPath "dist/$stage.zip" -Force
+
+      - name: upload release binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}-${{ matrix.python }}
-          path: target/wheels/*.whl
-      - name: publish to PyPI
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: maturin publish --no-sdist --interpreter python${{ matrix.python }} || true
+          name: release-binary-${{ matrix.name }}
+          path: dist/*.${{ matrix.archive }}
+          if-no-files-found: error
 
   docker:
-    name: build & push proxy image
+    name: docker (linux/amd64, linux/arm64)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: determine push flag
+        id: mode
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* || "${{ inputs.publish_docker }}" == "true" ]]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+
       - name: log in to ghcr.io
+        if: steps.mode.outputs.push == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: build & push
+
+      - name: extract image metadata & tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/unillm-proxy
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: build & push multi-arch proxy image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/unillm-proxy:latest
-            ghcr.io/${{ github.repository_owner }}/unillm-proxy:${{ github.ref_name }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.mode.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   github-release:
-    name: GitHub release
-    needs: [python-wheels, docker]
+    name: publish GitHub release
+    needs: [binaries, docker]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: create release
+
+      - name: resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ inputs.tag || 'v0.0.0-dryrun' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: download binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-binary-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: create GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
           generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ## Release Artifacts
+
+            | Platform | Architecture | Archive |
+            | --- | --- | --- |
+            | Linux | x86_64 | `unillm-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz` |
+            | Linux | arm64 | `unillm-${{ steps.meta.outputs.tag }}-linux-arm64.tar.gz` |
+            | macOS | arm64 (Apple Silicon) | `unillm-${{ steps.meta.outputs.tag }}-macos-arm64.tar.gz` |
+            | macOS | x86_64 (Intel) | `unillm-${{ steps.meta.outputs.tag }}-macos-x86_64.tar.gz` |
+            | Windows | x86_64 | `unillm-${{ steps.meta.outputs.tag }}-windows-x86_64.zip` |
+
+            Each archive includes `unillm-proxy` (SQLite + PostgreSQL support), `unillm_example_plugin`, `examples/plugins/`, `.env.example`, and `README.md`. Verify checksums with `SHA256SUMS.txt`.
+
+            ## Multi-arch Docker Image (`linux/amd64`, `linux/arm64`)
+
+            ```bash
+            docker pull ghcr.io/${{ github.repository_owner }}/unillm-proxy:${{ steps.meta.outputs.tag }}
+            ```

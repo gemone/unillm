@@ -46,6 +46,21 @@ pub enum AdminCmd {
         #[command(subcommand)]
         action: CrudCmd,
     },
+    /// First-class upstream Provider management (1 Provider -> N Keys).
+    Providers {
+        #[command(subcommand)]
+        action: ProvidersCmd,
+    },
+    /// Upstream multi-key provider pool management.
+    ProviderKeys {
+        #[command(subcommand)]
+        action: ProviderKeysCmd,
+    },
+    /// Protobuf/gRPC plugin management.
+    Plugins {
+        #[command(subcommand)]
+        action: PluginsCmd,
+    },
     /// Aggregated usage/cost.
     Usage {
         #[arg(long)]
@@ -105,6 +120,46 @@ pub enum CrudCmd {
         #[arg(num_args = 1..)]
         args: Vec<String>,
     },
+}
+
+/// First-class Provider commands.
+#[derive(Subcommand)]
+pub enum ProvidersCmd {
+    /// List all providers with their nested masked keys & health.
+    List,
+    /// Create or update a provider from a JSON body.
+    Create { json: String },
+    /// Delete a provider and all its keys by name.
+    Delete { name: String },
+    /// Add a key under a named provider.
+    AddKey { name: String, json: String },
+}
+
+/// Multi-key provider pool commands.
+#[derive(Subcommand)]
+pub enum ProviderKeysCmd {
+    /// List all provider keys (masked) and runtime health.
+    List {
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Add a provider key from a JSON body.
+    Create { json: String },
+    /// Delete a DB-backed provider key by UUID.
+    Delete { id: String },
+    /// Reset circuit breaker / cooldown for a key id.
+    ResetHealth { id: String },
+}
+
+/// Proto/gRPC plugin commands.
+#[derive(Subcommand)]
+pub enum PluginsCmd {
+    /// List registered plugins.
+    List,
+    /// Upsert a plugin from a JSON body.
+    Create { json: String },
+    /// Delete a plugin by UUID.
+    Delete { id: String },
 }
 
 /// Run an admin command against the proxy at `UNILLM_PROXY_URL`, authenticating with
@@ -193,6 +248,69 @@ pub async fn run_admin_at(
             CrudCmd::Delete { args } => {
                 let alias = one(&args, "routes delete <alias>")?;
                 delete(&client, base, &auth, &format!("/admin/routes/{alias}")).await?;
+            }
+        },
+        AdminCmd::Providers { action } => match action {
+            ProvidersCmd::List => {
+                get_list(&client, base, &auth, "/admin/providers").await?;
+            }
+            ProvidersCmd::Create { json } => {
+                let body: Value = serde_json::from_str(&json)?;
+                upsert(&client, base, &auth, "/admin/providers", body).await?;
+            }
+            ProvidersCmd::Delete { name } => {
+                delete(&client, base, &auth, &format!("/admin/providers/{name}")).await?;
+            }
+            ProvidersCmd::AddKey { name, json } => {
+                let body: Value = serde_json::from_str(&json)?;
+                upsert(
+                    &client,
+                    base,
+                    &auth,
+                    &format!("/admin/providers/{name}/keys"),
+                    body,
+                )
+                .await?;
+            }
+        },
+        AdminCmd::ProviderKeys { action } => match action {
+            ProviderKeysCmd::List { provider } => {
+                let mut req = client
+                    .get(format!("{base}/admin/provider-keys"))
+                    .header("authorization", &auth);
+                if let Some(p) = provider {
+                    req = req.query(&[("provider", p)]);
+                }
+                print_response(req.send().await?).await?;
+            }
+            ProviderKeysCmd::Create { json } => {
+                let body: Value = serde_json::from_str(&json)?;
+                upsert(&client, base, &auth, "/admin/provider-keys", body).await?;
+            }
+            ProviderKeysCmd::Delete { id } => {
+                delete(&client, base, &auth, &format!("/admin/provider-keys/{id}")).await?;
+            }
+            ProviderKeysCmd::ResetHealth { id } => {
+                print_response(
+                    client
+                        .post(format!("{base}/admin/provider-keys/{id}/reset-health"))
+                        .header("authorization", &auth)
+                        .send()
+                        .await?,
+                )
+                .await?;
+            }
+        },
+        AdminCmd::Plugins { action } => match action {
+            PluginsCmd::List => {
+                get_list(&client, base, &auth, "/admin/plugins").await?;
+            }
+            PluginsCmd::Create { json } => {
+                let body: Value = serde_json::from_str(&json)?;
+                upsert(&client, base, &auth, "/admin/plugins", body).await?;
+            }
+            PluginsCmd::Delete { id } => {
+                delete(&client, base, &auth, &format!("/admin/plugins/{id}")).await?;
             }
         },
         AdminCmd::Usage {
@@ -335,7 +453,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use unillm_storage::{
-        InMemoryCache, InMemoryRateLimiter, KeyStore, LogStore, ModelStore, RouteStore, SqliteStore,
+        InMemoryCache, InMemoryRateLimiter, KeyStore, LogStore, ModelStore, PluginStore,
+        ProviderKeyStore, ProviderStore, RouteStore, SqliteStore,
     };
     use uuid::Uuid;
 
@@ -345,11 +464,17 @@ mod tests {
         let routes: Arc<dyn RouteStore> = store.clone();
         let models: Arc<dyn ModelStore> = store.clone();
         let logs: Arc<dyn LogStore> = store.clone();
+        let providers_store: Arc<dyn ProviderStore> = store.clone();
+        let provider_keys: Arc<dyn ProviderKeyStore> = store.clone();
+        let plugins: Arc<dyn PluginStore> = store.clone();
         let stores = Stores {
             keys,
             routes,
             models,
             logs,
+            providers_store,
+            provider_keys,
+            plugins,
             rate_limiter: Arc::new(InMemoryRateLimiter::new()),
             cache: Arc::new(InMemoryCache::new()),
         };

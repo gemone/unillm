@@ -7,6 +7,40 @@ All notable changes to this project are documented here. The format is based on
 The full design contract lives in [`DESIGN.md`](./DESIGN.md); this file records what each
 release actually shipped.
 
+## [0.2.0] — 2026-12-29
+
+Adds first-class multi-key provider pools, a Protobuf/gRPC plugin runtime, an embedded Web UI,
+configurable Prometheus token-rate / per-model usage metrics, and multi-platform CI/Release
+automation.
+
+### Added
+
+- **First-class `Provider (1) → Keys (N)` hierarchy** (Bifrost-inspired) — configure upstream
+  providers (`base_url`, protocol type, retries, timeout, default headers) with multiple weighted
+  API keys, zero-weight backup fallback, error-classified failover, per-key circuit breakers and
+  cooldowns, DB migration `0005_providers.sql` (SQLite + PostgreSQL), and `/admin/providers*`
+  REST API (plus backward-compatible `/admin/provider-keys*`).
+- **Protobuf/gRPC plugin system (`unillm-plugin`)** (agentgateway-inspired) — defines
+  `unillm.plugin.v1.PluginService` (`GetMetadata`, `OnRequest`, `OnResponse`, bidirectional
+  `OnStreamEvent`, `OnError`), priority-ordered execution pipeline, `FailOpen`/`FailClosed`
+  failure modes, DB + env/file hot-reload (`/admin/plugins*`, `/admin/plugins/runtime`), and a
+  runnable `unillm_example_plugin` with sample configs under `examples/plugins/`.
+- **Embedded Web UI (`unillm Console` at `/ui`)** — zero-build-dependency control plane embedded
+  via `include_str!` with dark/light themes and 7 views: Overview, Playground, Providers, Proto
+  Plugins, Routes & Models, Virtual Keys (with explicit key-type guidance, session-secret preview,
+  and edit limits modal), and Logs/Usage/Cache/Metrics.
+- **Configurable Prometheus metrics (`unillm-proxy`)** — reports sliding-window token rates
+  (`tok/s`, `TPM`), per-request generation TPS histograms, streaming TTFT, and per-model call /
+  token usage counters. Configurable via `UNILLM_METRICS_*` env vars, `UNILLM_METRICS_CONFIG`
+  JSON file, runtime `GET`/`PATCH /admin/metrics/config`, `GET /admin/metrics/summary`, and the
+  Web UI.
+- **Full-stack E2E suite (`tests/e2e/`)** — multi-process `run_e2e.py` plus zero-dependency
+  headless Chrome CDP verification (`ui_e2e.mjs`).
+- **Multi-platform CI & Release** — updated Rust toolchain to `1.99.1`, `ci.yml` (Rust +
+  Postgres + Web UI/E2E + Python + Docker build + cargo-audit), `release.yml` (5-platform binary
+  archives for Linux amd64/arm64, macOS arm64/x86_64, Windows x86_64 + `SHA256SUMS.txt` +
+  multi-arch `linux/amd64,linux/arm64` GHCR Docker image with PostgreSQL enabled).
+
 ## [0.1.0] — 2026-07-27
 
 First stable release. A unified LLM framework: a shared Rust core, a Python SDK, and a
@@ -79,4 +113,5 @@ Responses dialect (`DESIGN.md` §5.3/§6.5), semantic cache (§7.4), OpenRouter 
 fan-out (§2.6), `n>1` (§4.6), embeddings/reranking, WebSocket/gRPC. Redis-backed rate-limit
 and cache primaries (in-memory now, trait-pluggable).
 
+[0.2.0]: https://github.com/gemone/unillm/releases/tag/v0.2.0
 [0.1.0]: https://github.com/gemone/unillm/releases/tag/v0.1.0

@@ -8,6 +8,33 @@ use std::time::Duration;
 
 use crate::error::CoreError;
 
+/// Error classification for multi-key failover and retry decisions (Bifrost-inspired).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// Key-specific failure (rate limit, quota exceeded, invalid/unauthorized key).
+    /// Rotate to another key immediately without sleeping.
+    KeyError,
+    /// Upstream infrastructure or network fault (5xx, IO, stream disconnect).
+    /// Retry the same key with backoff before falling back.
+    Transient,
+    /// Caller/request error (400, 404, serde, other 4xx).
+    /// Fail fast; neither key rotation nor fallback will help.
+    ClientError,
+}
+
+/// Classify a [`CoreError`] to decide between key rotation, retry, and fast-fail.
+pub fn classify_error(err: &CoreError) -> ErrorClass {
+    match err {
+        CoreError::RateLimited { .. } | CoreError::Unauthorized { .. } => ErrorClass::KeyError,
+        CoreError::ProviderError {
+            status: 402 | 429, ..
+        } => ErrorClass::KeyError,
+        CoreError::Io { .. } | CoreError::Stream { .. } => ErrorClass::Transient,
+        CoreError::ProviderError { status, .. } if *status >= 500 => ErrorClass::Transient,
+        _ => ErrorClass::ClientError,
+    }
+}
+
 /// How aggressively to retry a request (`DESIGN.md` §15.2).
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
@@ -99,5 +126,77 @@ mod tests {
         assert_eq!(p.delay(0), Duration::from_millis(500));
         assert_eq!(p.delay(1), Duration::from_millis(1000));
         assert_eq!(p.delay(2), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn classify_error_variants() {
+        assert_eq!(
+            classify_error(&CoreError::RateLimited {
+                message: "rl".into()
+            }),
+            ErrorClass::KeyError
+        );
+        assert_eq!(
+            classify_error(&CoreError::Unauthorized {
+                message: "bad key".into()
+            }),
+            ErrorClass::KeyError
+        );
+        assert_eq!(
+            classify_error(&CoreError::ProviderError {
+                status: 402,
+                message: "quota".into(),
+                raw: None,
+            }),
+            ErrorClass::KeyError
+        );
+        assert_eq!(
+            classify_error(&CoreError::ProviderError {
+                status: 429,
+                message: "too many".into(),
+                raw: None,
+            }),
+            ErrorClass::KeyError
+        );
+        assert_eq!(
+            classify_error(&CoreError::Io {
+                message: "reset".into()
+            }),
+            ErrorClass::Transient
+        );
+        assert_eq!(
+            classify_error(&CoreError::Stream {
+                message: "eof".into()
+            }),
+            ErrorClass::Transient
+        );
+        assert_eq!(
+            classify_error(&CoreError::ProviderError {
+                status: 503,
+                message: "down".into(),
+                raw: None,
+            }),
+            ErrorClass::Transient
+        );
+        assert_eq!(
+            classify_error(&CoreError::InvalidRequest {
+                message: "bad".into()
+            }),
+            ErrorClass::ClientError
+        );
+        assert_eq!(
+            classify_error(&CoreError::NotFound {
+                message: "nope".into()
+            }),
+            ErrorClass::ClientError
+        );
+        assert_eq!(
+            classify_error(&CoreError::ProviderError {
+                status: 400,
+                message: "bad".into(),
+                raw: None,
+            }),
+            ErrorClass::ClientError
+        );
     }
 }

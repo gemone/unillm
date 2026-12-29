@@ -3,8 +3,11 @@
 //! These are storage-level types (provider is a `String`, the snake_case serialization of
 //! `unillm_core::ProviderId`); the proxy converts to/from the core `ProviderId` at its boundary.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 /// A fallback target in a route's chain.
@@ -179,6 +182,150 @@ pub struct NewUsage {
     pub cache_read: i64,
     pub cache_creation: i64,
     pub cost_usd: Option<f64>,
+}
+
+/// A first-class upstream Provider row (`providers`, 1 Provider -> N Keys).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderRow {
+    pub id: Uuid,
+    pub name: String,
+    pub provider_type: String,
+    pub base_url: String,
+    pub default_headers: HashMap<String, String>,
+    pub timeout_secs: Option<i32>,
+    pub max_retries: i32,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Input for upserting a provider row (by unique `name`).
+#[derive(Debug, Clone)]
+pub struct NewProvider {
+    pub name: String,
+    pub provider_type: String,
+    pub base_url: String,
+    pub default_headers: HashMap<String, String>,
+    pub timeout_secs: Option<i32>,
+    pub max_retries: i32,
+    pub enabled: bool,
+}
+
+/// Partial update for a provider row (`PATCH /admin/providers/:name`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateProvider {
+    #[serde(default)]
+    pub provider_type: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub default_headers: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub timeout_secs: Option<Option<i32>>,
+    #[serde(default)]
+    pub max_retries: Option<i32>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// A weighted upstream provider API key row (`provider_keys`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderKeyRow {
+    pub id: Uuid,
+    pub provider: String,
+    pub name: String,
+    pub api_key: String,
+    pub base_url: Option<String>,
+    pub models: Vec<String>,
+    pub weight: f64,
+    pub extra_headers: HashMap<String, String>,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Input for creating a provider key row.
+#[derive(Debug, Clone)]
+pub struct NewProviderKey {
+    pub provider: String,
+    pub name: String,
+    pub api_key: String,
+    pub base_url: Option<String>,
+    pub models: Vec<String>,
+    pub weight: f64,
+    pub extra_headers: HashMap<String, String>,
+    pub enabled: bool,
+}
+
+/// Partial update for a provider key row (`PATCH /admin/provider-keys/:id`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateProviderKey {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub models: Option<Vec<String>>,
+    #[serde(default)]
+    pub weight: Option<f64>,
+    #[serde(default)]
+    pub extra_headers: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// A registered gRPC/proto plugin row (`plugins`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRow {
+    pub id: Uuid,
+    pub name: String,
+    pub endpoint: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub timeout_ms: i64,
+    pub failure_mode: String,
+    pub hooks: Vec<String>,
+    pub model_filter: Vec<String>,
+    pub config: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Input for upserting a plugin row (by `name`).
+#[derive(Debug, Clone)]
+pub struct NewPlugin {
+    pub name: String,
+    pub endpoint: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub timeout_ms: i64,
+    pub failure_mode: String,
+    pub hooks: Vec<String>,
+    pub model_filter: Vec<String>,
+    pub config: Value,
+}
+
+/// Partial update for a plugin row (`PATCH /admin/plugins/:id`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdatePlugin {
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub timeout_ms: Option<i64>,
+    #[serde(default)]
+    pub failure_mode: Option<String>,
+    #[serde(default)]
+    pub hooks: Option<Vec<String>>,
+    #[serde(default)]
+    pub model_filter: Option<Vec<String>>,
+    #[serde(default)]
+    pub config: Option<Value>,
 }
 
 /// Aggregation dimension for usage analytics (`DESIGN.md` §13.5).
