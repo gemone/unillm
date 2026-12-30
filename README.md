@@ -24,10 +24,18 @@ One shared Rust core does all the normalization, so nothing is translated twice.
 
 ## Quickstart — proxy
 
-The proxy accepts OpenAI Chat Completions (`/v1/chat/completions`), Anthropic Messages
-(`/v1/messages`), or canonical (`/unillm/v1/responses`) on the data plane, normalizes to its IR,
-routes to any configured backend, and returns the client's requested outbound format (override
-with `X-Unillm-Response-Format`).
+> New server? Run `./unillm-proxy init` (or `scripts/init.sh`) and follow the full
+> **[Server Init & Setup Guide](./docs/server-init-guide.md)** (binary, Docker, source/Postgres,
+> Web UI setup checklist, plugins, and metrics).
+>
+> **Quick connect**: `unillm-proxy connect <opencode|codex|commandcode|deepseek|claude-code|openai-sdk> --write`
+> generates/merges client configs, and `unillm-proxy admin providers preset <deepseek|openai|anthropic|openrouter|ollama|vllm>`
+> adds an upstream with routes (also in `/ui → Overview`).
+
+The proxy accepts OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses / Codex
+(`/v1/responses`), Anthropic Messages (`/v1/messages`), or canonical (`/unillm/v1/responses`) on the
+data plane, normalizes to its IR, routes to any configured backend, and returns the client's
+requested outbound format (override with `X-Unillm-Response-Format`).
 
 ```bash
 # 1. Configure (§14.1). At minimum: a pepper, an admin token, and one upstream key.

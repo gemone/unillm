@@ -126,6 +126,7 @@ async fn route_resolve_tenant_then_global() {
             provider: "openai".into(),
             native_model: "gpt-4o-mini".into(),
             fallback: vec![],
+            plugins: vec![],
             priority: 0,
             enabled: true,
         })
@@ -141,6 +142,7 @@ async fn route_resolve_tenant_then_global() {
                 provider: "openai".into(),
                 native_model: "gpt-4o-mini".into(),
             }],
+            plugins: vec!["p-route-a".into(), "p-route-b".into()],
             priority: 0,
             enabled: true,
         })
@@ -150,6 +152,7 @@ async fn route_resolve_tenant_then_global() {
     let tenant_route = store.resolve("fast", Some(t)).await.unwrap().unwrap();
     assert_eq!(tenant_route.provider, "anthropic");
     assert_eq!(tenant_route.fallback.len(), 1);
+    assert_eq!(tenant_route.plugins, vec!["p-route-a", "p-route-b"]);
 
     let global_route = store.resolve("fast", None).await.unwrap().unwrap();
     assert_eq!(global_route.provider, "openai");
@@ -230,12 +233,14 @@ async fn plugin_crud_round_trip() {
             priority: 10,
             timeout_ms: 3000,
             failure_mode: "fail_closed".into(),
+            scope: "global".into(),
             hooks: vec!["on_request".into(), "on_response".into()],
             model_filter: vec!["*".into()],
             config: serde_json::json!({"strict": true}),
         })
         .await
         .unwrap();
+    assert_eq!(p.scope, "global");
     assert_eq!(store.list_plugins().await.unwrap().len(), 1);
 
     let updated = store
@@ -244,6 +249,7 @@ async fn plugin_crud_round_trip() {
             UpdatePlugin {
                 enabled: Some(false),
                 priority: Some(5),
+                scope: Some("scoped".into()),
                 ..Default::default()
             },
         )
@@ -251,6 +257,7 @@ async fn plugin_crud_round_trip() {
         .unwrap();
     assert!(!updated.enabled);
     assert_eq!(updated.priority, 5);
+    assert_eq!(updated.scope, "scoped");
 
     // Upsert by same name updates in place.
     let up = store
@@ -261,6 +268,7 @@ async fn plugin_crud_round_trip() {
             priority: 1,
             timeout_ms: 2000,
             failure_mode: "fail_open".into(),
+            scope: "scoped".into(),
             hooks: vec!["on_request".into()],
             model_filter: vec![],
             config: serde_json::json!({}),
@@ -268,6 +276,7 @@ async fn plugin_crud_round_trip() {
         .await
         .unwrap();
     assert_eq!(up.endpoint, "http://127.0.0.1:50052");
+    assert_eq!(up.scope, "scoped");
     assert_eq!(store.list_plugins().await.unwrap().len(), 1);
 
     store.delete_plugin(up.id).await.unwrap();
@@ -285,11 +294,13 @@ async fn provider_crud_and_cascade_delete() {
             default_headers: HashMap::from([("x-env".into(), "lab".into())]),
             timeout_secs: Some(60),
             max_retries: 3,
+            plugins: vec!["p-auth".into()],
             enabled: true,
         })
         .await
         .unwrap();
     assert_eq!(p.name, "macmini-qwen");
+    assert_eq!(p.plugins, vec!["p-auth"]);
     assert_eq!(store.list_providers().await.unwrap().len(), 1);
 
     let updated = store
@@ -298,6 +309,7 @@ async fn provider_crud_and_cascade_delete() {
             UpdateProvider {
                 enabled: Some(false),
                 max_retries: Some(1),
+                plugins: Some(vec!["p-auth".into(), "p-audit".into()]),
                 ..Default::default()
             },
         )
@@ -305,6 +317,7 @@ async fn provider_crud_and_cascade_delete() {
         .unwrap();
     assert!(!updated.enabled);
     assert_eq!(updated.max_retries, 1);
+    assert_eq!(updated.plugins, vec!["p-auth", "p-audit"]);
 
     store
         .create_provider_key(NewProviderKey {

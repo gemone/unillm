@@ -35,6 +35,40 @@ async fn main() {
     init_tracing();
     let cli = Cli::parse();
     match cli.command {
+        Some(TopCmd::Init { output, force }) => match unillm_proxy::cli::run_init(&output, force) {
+            Ok(guide) => print!("{guide}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some(TopCmd::Connect {
+            target,
+            proxy_url,
+            model,
+            models,
+            api_key,
+            api,
+            write,
+            output,
+            force,
+        }) => match unillm_proxy::cli::run_connect(
+            &target,
+            proxy_url,
+            model,
+            models,
+            api_key,
+            api,
+            write,
+            output.as_deref(),
+            force,
+        ) {
+            Ok(text) => print!("{text}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
         Some(TopCmd::Admin { cmd }) => {
             if let Err(e) = unillm_proxy::cli::run_admin(cmd).await {
                 eprintln!("error: {e}");
@@ -199,8 +233,9 @@ async fn serve() {
         );
     }
 
-    // 3) Load proto/gRPC plugins (env/file + DB).
+    // 3) Load proto/gRPC plugins (env/file + DB) and discover plugin providers + custom routes.
     let plugin_manager = Arc::new(PluginManager::new());
+    providers.set_plugin_manager(plugin_manager.clone()).await;
     for pcfg in cfg.plugins {
         plugin_manager.upsert_config(pcfg).await;
     }
@@ -215,6 +250,8 @@ async fn serve() {
         }
         Err(e) => tracing::warn!("failed to load DB plugins: {e}"),
     }
+    plugin_manager.refresh_custom_routes().await;
+    providers.sync_plugin_providers().await;
 
     let stores = Stores {
         keys,

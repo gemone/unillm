@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use unillm_plugin::{FailureMode, PluginConfig, PluginHook};
+use unillm_plugin::{FailureMode, PluginConfig, PluginHook, PluginScope};
 use unillm_storage::{
     GroupBy, NewModel, NewPlugin, NewProvider, NewProviderKey, NewRoute, NewVirtualKey, PluginRow,
     ProviderKeyRow, ProviderRow, StoreError, UpdateKey, UpdatePlugin, UpdateProvider,
@@ -29,7 +29,8 @@ use unillm_storage::{
 use crate::config::parse_provider_str;
 use crate::middleware::auth::{extract_token, require_admin};
 use crate::provider_pool::{
-    KeyHealthSnapshot, ProviderKeySpec, ProviderRegistry, ProviderSpec, validate_weight,
+    KeyHealthSnapshot, ProviderBackendKind, ProviderKeySpec, ProviderRegistry, ProviderSpec,
+    validate_weight,
 };
 use crate::server::{AppState, error_response};
 
@@ -76,6 +77,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/admin/plugins", post(upsert_plugin).get(list_plugins))
         .route("/admin/plugins/runtime", get(list_runtime_plugins))
+        .route("/admin/plugins/capabilities", get(list_plugin_capabilities))
+        .route("/admin/presets", get(list_presets))
         .route(
             "/admin/plugins/{id}",
             patch(update_plugin).delete(delete_plugin),
@@ -111,6 +114,9 @@ async fn admin_auth(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    if let Err(e) = crate::middleware::auth::reject_query_key(req.uri()) {
+        return error_response(&e);
+    }
     let token = extract_token(req.headers());
     if let Err(e) = require_admin(token.as_deref(), &state.admin_token) {
         return error_response(&e);
@@ -292,6 +298,8 @@ struct RouteInput {
     #[serde(default)]
     fallback: Vec<unillm_storage::model::FallbackTarget>,
     #[serde(default)]
+    plugins: Vec<String>,
+    #[serde(default)]
     priority: i32,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -307,6 +315,7 @@ async fn upsert_route(State(state): State<AppState>, Json(r): Json<RouteInput>) 
             provider: r.provider,
             native_model: r.native_model,
             fallback: r.fallback,
+            plugins: r.plugins,
             priority: r.priority,
             enabled: r.enabled,
         })
@@ -429,6 +438,8 @@ struct UpsertProviderRequest {
     timeout_secs: Option<i32>,
     #[serde(default = "default_max_retries")]
     max_retries: i32,
+    #[serde(default)]
+    plugins: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
     /// Optional initial child keys created atomically with the provider.
@@ -464,6 +475,7 @@ struct ProviderView {
     default_headers: HashMap<String, String>,
     timeout_secs: Option<i32>,
     max_retries: i32,
+    plugins: Vec<String>,
     enabled: bool,
     source: String,
     keys: Vec<ProviderKeyView>,
@@ -471,11 +483,12 @@ struct ProviderView {
 }
 
 pub fn row_to_provider_spec(row: &ProviderRow) -> Result<ProviderSpec, unillm_core::CoreError> {
-    let provider_type = parse_provider_str(&row.provider_type).ok_or_else(|| {
+    let provider_type = ProviderBackendKind::parse(&row.provider_type).ok_or_else(|| {
         unillm_core::CoreError::InvalidRequest {
             message: format!("unknown provider_type '{}'", row.provider_type),
         }
     })?;
+    let requires_api_key = !matches!(provider_type, ProviderBackendKind::Plugin(_));
     Ok(ProviderSpec {
         name: row.name.to_ascii_lowercase(),
         provider_type,
@@ -485,7 +498,9 @@ pub fn row_to_provider_spec(row: &ProviderRow) -> Result<ProviderSpec, unillm_co
             .timeout_secs
             .and_then(|t| if t > 0 { Some(t as u64) } else { None }),
         max_retries: row.max_retries.max(0) as u32,
+        plugins: row.plugins.clone(),
         enabled: row.enabled,
+        requires_api_key,
         source: "db".into(),
     })
 }
@@ -507,7 +522,29 @@ async fn ensure_provider_row(state: &AppState, name: &str) -> Result<ProviderRow
                 default_headers: HashMap::new(),
                 timeout_secs: None,
                 max_retries: 2,
+                plugins: Vec::new(),
                 enabled: true,
+            })
+            .await
+            .map_err(|e| Box::new(err_store(e)))?;
+        if let Ok(pspec) = row_to_provider_spec(&row) {
+            let _ = state.providers.upsert_provider(pspec).await;
+        }
+        return Ok(row);
+    }
+    if let Some(snap) = state.providers.get_provider_snapshot(&lower).await {
+        let row = state
+            .stores
+            .providers_store
+            .upsert_provider(NewProvider {
+                name: lower.clone(),
+                provider_type: snap.provider_type,
+                base_url: snap.base_url,
+                default_headers: snap.default_headers,
+                timeout_secs: snap.timeout_secs.map(|t| t as i32),
+                max_retries: snap.max_retries as i32,
+                plugins: snap.plugins,
+                enabled: snap.enabled,
             })
             .await
             .map_err(|e| Box::new(err_store(e)))?;
@@ -556,6 +593,7 @@ async fn build_provider_view(
         default_headers: row.default_headers,
         timeout_secs: row.timeout_secs,
         max_retries: row.max_retries,
+        plugins: row.plugins,
         enabled: row.enabled,
         source: "db".into(),
         keys,
@@ -621,6 +659,7 @@ async fn list_providers(State(state): State<AppState>) -> Response {
             default_headers: snap.default_headers,
             timeout_secs: snap.timeout_secs.map(|t| t as i32),
             max_retries: snap.max_retries as i32,
+            plugins: snap.plugins,
             enabled: snap.enabled,
             source: snap.source,
             keys,
@@ -651,6 +690,7 @@ async fn get_provider(State(state): State<AppState>, Path(name): Path<String>) -
             default_headers: snap.default_headers,
             timeout_secs: snap.timeout_secs.map(|t| t as i32),
             max_retries: snap.max_retries as i32,
+            plugins: snap.plugins,
             enabled: snap.enabled,
             source: snap.source,
             keys: vec![],
@@ -674,7 +714,7 @@ async fn upsert_provider(
             message: "provider name must be non-empty".into(),
         });
     }
-    let Some(ptype) = parse_provider_str(&req.provider_type) else {
+    let Some(ptype) = ProviderBackendKind::parse(&req.provider_type) else {
         return error_response(&unillm_core::CoreError::InvalidRequest {
             message: format!("unknown provider_type '{}'", req.provider_type),
         });
@@ -682,11 +722,20 @@ async fn upsert_provider(
     let base_url = req
         .base_url
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| unillm_core::default_base_url(ptype).to_string());
+        .unwrap_or_else(|| match &ptype {
+            ProviderBackendKind::Builtin(pid) => unillm_core::default_base_url(*pid).to_string(),
+            ProviderBackendKind::Plugin(_) => String::new(),
+        });
+    let mut seen_key_names = std::collections::HashSet::new();
     for k in &req.keys {
         if k.name.trim().is_empty() || k.api_key.trim().is_empty() {
             return error_response(&unillm_core::CoreError::InvalidRequest {
                 message: "key name and api_key must be non-empty".into(),
+            });
+        }
+        if !seen_key_names.insert(k.name.trim().to_ascii_lowercase()) {
+            return error_response(&unillm_core::CoreError::InvalidRequest {
+                message: format!("duplicate key name '{}' in request", k.name),
             });
         }
         if let Err(e) = validate_weight(k.weight) {
@@ -704,6 +753,7 @@ async fn upsert_provider(
             default_headers: req.default_headers,
             timeout_secs: req.timeout_secs,
             max_retries: req.max_retries.max(0),
+            plugins: req.plugins,
             enabled: req.enabled,
         })
         .await
@@ -717,28 +767,72 @@ async fn upsert_provider(
         return error_response(&e);
     }
 
-    // Create optional initial keys.
-    for k in req.keys {
-        let krow = match state
+    // Create or update optional initial keys (idempotent on existing (provider, name)).
+    if !req.keys.is_empty() {
+        let existing_keys: HashMap<String, ProviderKeyRow> = match state
             .stores
             .provider_keys
-            .create_provider_key(NewProviderKey {
-                provider: lower_name.clone(),
-                name: k.name,
-                api_key: k.api_key,
-                base_url: k.base_url.filter(|s| !s.trim().is_empty()),
-                models: k.models,
-                weight: k.weight,
-                extra_headers: k.extra_headers,
-                enabled: k.enabled,
-            })
+            .list_provider_keys(Some(&lower_name))
             .await
         {
-            Ok(kr) => kr,
+            Ok(rows) => rows
+                .into_iter()
+                .map(|kr| (kr.name.to_ascii_lowercase(), kr))
+                .collect(),
             Err(e) => return err_store(e),
         };
-        if let Ok(spec) = row_to_provider_key_spec(&krow, &state.providers).await {
-            let _ = state.providers.upsert_key(spec).await;
+        for k in req.keys {
+            let k_lower = k.name.to_ascii_lowercase();
+            let base_url_override = k.base_url.filter(|s| !s.trim().is_empty());
+            let krow = if let Some(existing) = existing_keys.get(&k_lower) {
+                match state
+                    .stores
+                    .provider_keys
+                    .update_provider_key(
+                        existing.id,
+                        UpdateProviderKey {
+                            name: Some(k.name),
+                            api_key: Some(k.api_key),
+                            base_url: base_url_override,
+                            models: Some(k.models),
+                            weight: Some(k.weight),
+                            extra_headers: Some(k.extra_headers),
+                            enabled: Some(k.enabled),
+                        },
+                    )
+                    .await
+                {
+                    Ok(kr) => kr,
+                    Err(e) => return err_store(e),
+                }
+            } else {
+                match state
+                    .stores
+                    .provider_keys
+                    .create_provider_key(NewProviderKey {
+                        provider: lower_name.clone(),
+                        name: k.name,
+                        api_key: k.api_key,
+                        base_url: base_url_override,
+                        models: k.models,
+                        weight: k.weight,
+                        extra_headers: k.extra_headers,
+                        enabled: k.enabled,
+                    })
+                    .await
+                {
+                    Ok(kr) => kr,
+                    Err(e) => return err_store(e),
+                }
+            };
+            match row_to_provider_key_spec(&krow, &state.providers).await {
+                Ok(spec) => {
+                    if let Err(e) = state.providers.upsert_key(spec).await {
+                        return error_response(&e);
+                    }
+                }
+                Err(e) => return error_response(&e),
+            }
         }
     }
 
@@ -757,7 +851,7 @@ async fn update_provider(
     Json(update): Json<UpdateProvider>,
 ) -> Response {
     if let Some(pt) = &update.provider_type
-        && parse_provider_str(pt).is_none()
+        && ProviderBackendKind::parse(pt).is_none()
     {
         return error_response(&unillm_core::CoreError::InvalidRequest {
             message: format!("unknown provider_type '{pt}'"),
@@ -1104,6 +1198,8 @@ struct UpsertPluginRequest {
     timeout_ms: i64,
     #[serde(default = "default_failure_mode")]
     failure_mode: String,
+    #[serde(default = "default_plugin_scope")]
+    scope: String,
     #[serde(default = "default_plugin_hooks")]
     hooks: Vec<String>,
     #[serde(default)]
@@ -1120,6 +1216,10 @@ fn default_failure_mode() -> String {
     "fail_open".into()
 }
 
+fn default_plugin_scope() -> String {
+    "global".into()
+}
+
 fn default_plugin_hooks() -> Vec<String> {
     vec!["on_request".into()]
 }
@@ -1134,6 +1234,10 @@ pub fn row_to_plugin_config(row: &PluginRow) -> Result<PluginConfig, unillm_core
             message: format!("invalid failure_mode '{}'", row.failure_mode),
         }
     })?;
+    let scope =
+        PluginScope::parse(&row.scope).ok_or_else(|| unillm_core::CoreError::InvalidRequest {
+            message: format!("invalid plugin scope '{}'", row.scope),
+        })?;
     let mut hooks = Vec::with_capacity(row.hooks.len());
     for h in &row.hooks {
         let parsed =
@@ -1150,6 +1254,7 @@ pub fn row_to_plugin_config(row: &PluginRow) -> Result<PluginConfig, unillm_core
         priority: row.priority,
         timeout_ms: row.timeout_ms.max(1) as u64,
         failure_mode,
+        scope,
         hooks,
         model_filter: row.model_filter.clone(),
         config: row.config.clone(),
@@ -1175,6 +1280,11 @@ async fn upsert_plugin(
             message: format!("invalid failure_mode '{}'", req.failure_mode),
         });
     }
+    if PluginScope::parse(&req.scope).is_none() {
+        return error_response(&unillm_core::CoreError::InvalidRequest {
+            message: format!("invalid plugin scope '{}'", req.scope),
+        });
+    }
     for h in &req.hooks {
         if PluginHook::parse(h).is_none() {
             return error_response(&unillm_core::CoreError::InvalidRequest {
@@ -1192,6 +1302,7 @@ async fn upsert_plugin(
             priority: req.priority,
             timeout_ms: req.timeout_ms,
             failure_mode: req.failure_mode.to_ascii_lowercase(),
+            scope: req.scope.to_ascii_lowercase(),
             hooks: req.hooks,
             model_filter: req.model_filter,
             config: req.config,
@@ -1203,6 +1314,7 @@ async fn upsert_plugin(
     };
     if let Ok(cfg) = row_to_plugin_config(&row) {
         state.plugin_manager.upsert_config(cfg).await;
+        state.sync_plugins().await;
     }
     ok_json(row)
 }
@@ -1220,10 +1332,80 @@ async fn list_runtime_plugins(State(state): State<AppState>) -> Response {
     ok_json(configs)
 }
 
+#[derive(Debug, Deserialize)]
+struct PresetsQuery {
+    base_url: Option<String>,
+    model: Option<String>,
+    wire_api: Option<String>,
+}
+
+/// Quick-connect presets: upstream provider presets plus rendered client configs (OpenCode, Codex
+/// CLI, Command Code, DeepSeek, Claude Code, OpenAI SDK) populated with the active route aliases.
+async fn list_presets(State(state): State<AppState>, Query(q): Query<PresetsQuery>) -> Response {
+    let mut aliases: Vec<String> = match state.stores.routes.list_routes(None).await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.alias)
+            .collect(),
+        Err(e) => return err_store(e),
+    };
+    aliases.sort();
+    aliases.dedup();
+    if aliases.is_empty() {
+        aliases.push("gpt-4o".into());
+    }
+    let model = q
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| aliases[0].clone());
+    let opts = crate::presets::ClientPresetOptions {
+        proxy_url: q
+            .base_url
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8080".into()),
+        api_key: None,
+        model,
+        models: aliases.clone(),
+        wire_api: q.wire_api.filter(|w| !w.trim().is_empty()),
+    };
+    let client_presets = match crate::presets::render_all_client_presets(&opts) {
+        Ok(list) => list,
+        Err(message) => {
+            return error_response(&unillm_core::CoreError::InvalidRequest { message });
+        }
+    };
+    ok_json(json!({
+        "provider_presets": crate::presets::provider_presets(),
+        "client_presets": client_presets,
+        "active_models": aliases,
+    }))
+}
+
+/// Return plugin-provided upstream providers and custom native inbound routes.
+async fn list_plugin_capabilities(State(state): State<AppState>) -> Response {
+    let providers: Vec<_> = state
+        .providers
+        .list_providers()
+        .await
+        .into_iter()
+        .filter(|p| {
+            p.source == "plugin"
+                || p.provider_type == "plugin"
+                || p.provider_type.starts_with("plugin:")
+        })
+        .collect();
+    let custom_routes = state.plugin_manager.list_custom_routes().await;
+    ok_json(json!({
+        "providers": providers,
+        "custom_routes": custom_routes,
+    }))
+}
+
 async fn update_plugin(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    Json(update): Json<UpdatePlugin>,
+    Json(mut update): Json<UpdatePlugin>,
 ) -> Response {
     if let Some(t) = update.timeout_ms
         && t <= 0
@@ -1232,12 +1414,21 @@ async fn update_plugin(
             message: "timeout_ms must be > 0".into(),
         });
     }
-    if let Some(fm) = &update.failure_mode
-        && FailureMode::parse(fm).is_none()
-    {
-        return error_response(&unillm_core::CoreError::InvalidRequest {
-            message: format!("invalid failure_mode '{fm}'"),
-        });
+    if let Some(fm) = &mut update.failure_mode {
+        if FailureMode::parse(fm).is_none() {
+            return error_response(&unillm_core::CoreError::InvalidRequest {
+                message: format!("invalid failure_mode '{fm}'"),
+            });
+        }
+        *fm = fm.to_ascii_lowercase();
+    }
+    if let Some(scope) = &mut update.scope {
+        if PluginScope::parse(scope).is_none() {
+            return error_response(&unillm_core::CoreError::InvalidRequest {
+                message: format!("invalid plugin scope '{scope}'"),
+            });
+        }
+        *scope = scope.to_ascii_lowercase();
     }
     if let Some(hooks) = &update.hooks {
         for h in hooks {
@@ -1254,6 +1445,7 @@ async fn update_plugin(
     };
     if let Ok(cfg) = row_to_plugin_config(&row) {
         state.plugin_manager.upsert_config(cfg).await;
+        state.sync_plugins().await;
     }
     ok_json(row)
 }
@@ -1262,6 +1454,7 @@ async fn delete_plugin(State(state): State<AppState>, Path(id): Path<Uuid>) -> R
     match state.stores.plugins.delete_plugin(id).await {
         Ok(()) => {
             state.plugin_manager.remove_by_id(&id.to_string()).await;
+            state.sync_plugins().await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => err_store(e),

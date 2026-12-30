@@ -9,6 +9,16 @@ enum HookPhase {
   HOOK_PHASE_ON_RESPONSE = 2;
   HOOK_PHASE_ON_STREAM_EVENT = 3;
   HOOK_PHASE_ON_ERROR = 4;
+  HOOK_PHASE_PROVIDER = 5;
+  HOOK_PHASE_CUSTOM_ROUTE = 6;
+}
+
+// Wire format that a plugin converts to/from (unillm handles cross-conversion across all 3).
+enum WireFormat {
+  WIRE_FORMAT_UNSPECIFIED = 0;
+  WIRE_FORMAT_OPENAI_CHAT = 1;
+  WIRE_FORMAT_ANTHROPIC = 2;
+  WIRE_FORMAT_CANONICAL = 3;
 }
 
 // Behavior when a plugin call fails or times out.
@@ -189,6 +199,164 @@ message ErrorHookDecision {
   map<string, string> metadata_mutations = 1;
 }
 
+// --- Provider Adapter (custom auth, custom path, 1-of-3 format conversion) ---
+
+message ListProvidersRequest {}
+
+message ProviderPluginSpec {
+  // Logical provider name registered in unillm (e.g. "corp-llm").
+  string name = 1;
+  string default_base_url = 2;
+  map<string, string> default_headers = 3;
+  uint32 max_retries = 4;
+  optional uint64 timeout_secs = 5;
+  string description = 6;
+  // When false, routes can call this provider even with 0 keys in its pool.
+  bool requires_api_key = 7;
+}
+
+message ListProvidersResponse {
+  repeated ProviderPluginSpec providers = 1;
+}
+
+message ProviderRequestInput {
+  RequestContext context = 1;
+  string provider_name = 2;
+  string base_url = 3;
+  // Selected upstream pool API key (empty if keyless).
+  string api_key = 4;
+  // Merged provider default headers + key extra headers + OnRequest upstream header mutations.
+  map<string, string> provider_headers = 5;
+  bool stream = 6;
+  // Pre-rendered in all 3 formats so a plugin can pick whichever is easiest to adapt.
+  bytes canonical_request_json = 7;
+  bytes openai_chat_request_json = 8;
+  bytes anthropic_request_json = 9;
+}
+
+message HttpDispatchPlan {
+  // HTTP method (defaults to "POST").
+  string method = 1;
+  // Absolute URL or relative path joined onto provider's base_url (e.g. "/v2/chat").
+  string url = 2;
+  // Exact HTTP headers sent upstream (full custom auth support).
+  map<string, string> headers = 3;
+  // Optional HTTP body bytes; if empty, unillm sends the rendered payload for request_format.
+  bytes body = 4;
+  WireFormat request_format = 5;
+  // Format that unillm should decode upstream (or TransformProviderResponse) output from.
+  WireFormat response_format = 6;
+  // If true, call TransformProviderResponse / TransformProviderStream on upstream output.
+  bool transform_response = 7;
+}
+
+message DirectExecutePlan {}
+
+message ProviderRequestPlan {
+  oneof mode {
+    HttpDispatchPlan http = 1;
+    DirectExecutePlan direct = 2;
+  }
+}
+
+message ProviderResponseInput {
+  RequestContext context = 1;
+  string provider_name = 2;
+  uint32 status_code = 3;
+  map<string, string> headers = 4;
+  bytes body = 5;
+}
+
+message ProviderResponseOutput {
+  uint32 status_code = 1;
+  // Any ONE of OPENAI_CHAT, ANTHROPIC, or CANONICAL; unillm translates to client dialect.
+  WireFormat format = 2;
+  bytes payload_json = 3;
+  map<string, string> response_headers = 4;
+  optional string error_message = 5;
+  optional uint64 retry_after_ms = 6;
+}
+
+message ProviderStreamChunkInput {
+  RequestContext context = 1;
+  string provider_name = 2;
+  uint64 sequence = 3;
+  string sse_event = 4;
+  bytes data = 5;
+  bool is_eof = 6;
+}
+
+message ProviderStreamChunkOutput {
+  uint64 sequence = 1;
+  // Any ONE of OPENAI_CHAT, ANTHROPIC, or CANONICAL; unillm translates to client SSE format.
+  WireFormat format = 2;
+  string sse_event = 3;
+  bytes payload_json = 4;
+  bool is_done = 5;
+  bool drop = 6;
+  optional string error_message = 7;
+}
+
+// --- Custom Native Inbound Routes (arbitrary path + custom conversions) ------
+
+message ListCustomRoutesRequest {}
+
+message CustomRouteSpec {
+  // HTTP method ("POST", "GET", "*", etc.).
+  string method = 1;
+  // Exact path or prefix ending with "*" (e.g. "/custom/v1/generate" or "/custom/*").
+  string path_prefix = 2;
+  // When true, proxy enforces Virtual Key auth (data scope) before calling plugin.
+  // Convert actions require require_auth = true.
+  bool require_auth = 3;
+  string description = 4;
+}
+
+message ListCustomRoutesResponse {
+  repeated CustomRouteSpec routes = 1;
+}
+
+message CustomRouteRequest {
+  RequestContext context = 1;
+  string method = 2;
+  string path = 3;
+  string query = 4;
+  bytes body = 5;
+}
+
+message CustomRouteConvertAction {
+  // Format of request_json produced by plugin (any ONE of the 3 formats).
+  WireFormat request_format = 1;
+  bytes request_json = 2;
+  // Desired format passed to TransformCustomRouteResponse (or returned directly).
+  WireFormat response_format = 3;
+  bool transform_response = 4;
+  map<string, string> metadata_mutations = 5;
+}
+
+message CustomRouteHttpResponse {
+  uint32 status_code = 1;
+  map<string, string> headers = 2;
+  bytes body = 3;
+}
+
+message CustomRouteDecision {
+  oneof action {
+    CustomRouteConvertAction convert = 1;
+    CustomRouteHttpResponse direct = 2;
+  }
+}
+
+message CustomRouteResponseInput {
+  RequestContext context = 1;
+  string method = 2;
+  string path = 3;
+  uint32 status_code = 4;
+  WireFormat format = 5;
+  bytes payload_json = 6;
+  map<string, string> headers = 7;
+}
+
 // --- Service -----------------------------------------------------------------
 
 service PluginService {
@@ -197,4 +365,17 @@ service PluginService {
   rpc OnResponse(ResponseHookInput) returns (ResponseHookDecision);
   rpc OnStreamEvent(stream StreamHookInput) returns (stream StreamHookDecision);
   rpc OnError(ErrorHookInput) returns (ErrorHookDecision);
+
+  // Provider adapter RPCs (custom auth, custom path, 1-of-3 conversion or direct execution).
+  rpc ListProviders(ListProvidersRequest) returns (ListProvidersResponse);
+  rpc PrepareProviderRequest(ProviderRequestInput) returns (ProviderRequestPlan);
+  rpc TransformProviderResponse(ProviderResponseInput) returns (ProviderResponseOutput);
+  rpc TransformProviderStream(stream ProviderStreamChunkInput) returns (stream ProviderStreamChunkOutput);
+  rpc InvokeProvider(ProviderRequestInput) returns (ProviderResponseOutput);
+  rpc InvokeProviderStream(ProviderRequestInput) returns (stream ProviderStreamChunkOutput);
+
+  // Custom native inbound route RPCs.
+  rpc ListCustomRoutes(ListCustomRoutesRequest) returns (ListCustomRoutesResponse);
+  rpc HandleCustomRoute(CustomRouteRequest) returns (CustomRouteDecision);
+  rpc TransformCustomRouteResponse(CustomRouteResponseInput) returns (CustomRouteHttpResponse);
 }

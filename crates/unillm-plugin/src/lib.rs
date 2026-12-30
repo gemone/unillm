@@ -19,12 +19,14 @@ pub mod manager;
 pub mod server;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use thiserror::Error;
 
 pub use client::GrpcPlugin;
-pub use config::{FailureMode, PluginConfig, PluginHook, pattern_matches};
+pub use config::{FailureMode, PluginConfig, PluginHook, PluginScope, pattern_matches};
 pub use manager::{
-    PluginManager, RequestPluginOutcome, ResponsePluginOutcome, StreamEventOutcome, StreamPipeline,
+    CustomRouteSnapshot, PluginManager, RequestPluginOutcome, ResponsePluginOutcome,
+    StreamEventOutcome, StreamPipeline,
 };
 pub use server::{serve_plugin, serve_plugin_on_listener};
 
@@ -48,6 +50,16 @@ pub trait PluginStreamSession: Send {
         &mut self,
         input: pb::StreamHookInput,
     ) -> Result<pb::StreamHookDecision, PluginError>;
+    async fn close(&mut self);
+}
+
+/// An open bidirectional streaming transformer session for provider responses.
+#[async_trait]
+pub trait ProviderStreamSession: Send {
+    async fn process(
+        &mut self,
+        input: pb::ProviderStreamChunkInput,
+    ) -> Result<pb::ProviderStreamChunkOutput, PluginError>;
     async fn close(&mut self);
 }
 
@@ -92,6 +104,81 @@ pub trait Plugin: Send + Sync {
         let _ = input;
         Ok(pb::ErrorHookDecision::default())
     }
+
+    // --- Provider adapter methods ---
+
+    async fn list_providers(&self) -> Result<Vec<pb::ProviderPluginSpec>, PluginError> {
+        Ok(vec![])
+    }
+
+    async fn prepare_provider_request(
+        &self,
+        input: pb::ProviderRequestInput,
+    ) -> Result<pb::ProviderRequestPlan, PluginError> {
+        let _ = input;
+        Err(PluginError::Rpc("provider adapter not supported".into()))
+    }
+
+    async fn transform_provider_response(
+        &self,
+        input: pb::ProviderResponseInput,
+    ) -> Result<pb::ProviderResponseOutput, PluginError> {
+        let _ = input;
+        Err(PluginError::Rpc(
+            "transform_provider_response not supported".into(),
+        ))
+    }
+
+    async fn open_provider_transform_stream(
+        &self,
+    ) -> Result<Box<dyn ProviderStreamSession>, PluginError> {
+        Err(PluginError::Rpc(
+            "transform_provider_stream not supported".into(),
+        ))
+    }
+
+    async fn invoke_provider(
+        &self,
+        input: pb::ProviderRequestInput,
+    ) -> Result<pb::ProviderResponseOutput, PluginError> {
+        let _ = input;
+        Err(PluginError::Rpc("invoke_provider not supported".into()))
+    }
+
+    async fn invoke_provider_stream(
+        &self,
+        input: pb::ProviderRequestInput,
+    ) -> Result<BoxStream<'static, Result<pb::ProviderStreamChunkOutput, PluginError>>, PluginError>
+    {
+        let _ = input;
+        Err(PluginError::Rpc(
+            "invoke_provider_stream not supported".into(),
+        ))
+    }
+
+    // --- Custom native inbound route methods ---
+
+    async fn list_custom_routes(&self) -> Result<Vec<pb::CustomRouteSpec>, PluginError> {
+        Ok(vec![])
+    }
+
+    async fn handle_custom_route(
+        &self,
+        input: pb::CustomRouteRequest,
+    ) -> Result<pb::CustomRouteDecision, PluginError> {
+        let _ = input;
+        Err(PluginError::Rpc("custom routes not supported".into()))
+    }
+
+    async fn transform_custom_route_response(
+        &self,
+        input: pb::CustomRouteResponseInput,
+    ) -> Result<pb::CustomRouteHttpResponse, PluginError> {
+        let _ = input;
+        Err(PluginError::Rpc(
+            "transform_custom_route_response not supported".into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -116,6 +203,10 @@ mod tests {
     impl pb::plugin_service_server::PluginService for TestGuardrailPlugin {
         type OnStreamEventStream =
             futures::stream::BoxStream<'static, Result<pb::StreamHookDecision, Status>>;
+        type TransformProviderStreamStream =
+            futures::stream::BoxStream<'static, Result<pb::ProviderStreamChunkOutput, Status>>;
+        type InvokeProviderStreamStream =
+            futures::stream::BoxStream<'static, Result<pb::ProviderStreamChunkOutput, Status>>;
 
         async fn get_metadata(
             &self,
@@ -293,6 +384,69 @@ mod tests {
         ) -> Result<Response<pb::ErrorHookDecision>, Status> {
             Ok(Response::new(pb::ErrorHookDecision::default()))
         }
+
+        async fn list_providers(
+            &self,
+            _req: Request<pb::ListProvidersRequest>,
+        ) -> Result<Response<pb::ListProvidersResponse>, Status> {
+            Ok(Response::new(pb::ListProvidersResponse::default()))
+        }
+
+        async fn prepare_provider_request(
+            &self,
+            _req: Request<pb::ProviderRequestInput>,
+        ) -> Result<Response<pb::ProviderRequestPlan>, Status> {
+            Err(Status::unimplemented("not implemented"))
+        }
+
+        async fn transform_provider_response(
+            &self,
+            _req: Request<pb::ProviderResponseInput>,
+        ) -> Result<Response<pb::ProviderResponseOutput>, Status> {
+            Err(Status::unimplemented("not implemented"))
+        }
+
+        async fn transform_provider_stream(
+            &self,
+            _req: Request<Streaming<pb::ProviderStreamChunkInput>>,
+        ) -> Result<Response<Self::TransformProviderStreamStream>, Status> {
+            Err(Status::unimplemented("not implemented"))
+        }
+
+        async fn invoke_provider(
+            &self,
+            _req: Request<pb::ProviderRequestInput>,
+        ) -> Result<Response<pb::ProviderResponseOutput>, Status> {
+            Err(Status::unimplemented("not implemented"))
+        }
+
+        async fn invoke_provider_stream(
+            &self,
+            _req: Request<pb::ProviderRequestInput>,
+        ) -> Result<Response<Self::InvokeProviderStreamStream>, Status> {
+            Err(Status::unimplemented("not implemented"))
+        }
+
+        async fn list_custom_routes(
+            &self,
+            _req: Request<pb::ListCustomRoutesRequest>,
+        ) -> Result<Response<pb::ListCustomRoutesResponse>, Status> {
+            Ok(Response::new(pb::ListCustomRoutesResponse::default()))
+        }
+
+        async fn handle_custom_route(
+            &self,
+            _req: Request<pb::CustomRouteRequest>,
+        ) -> Result<Response<pb::CustomRouteDecision>, Status> {
+            Err(Status::unimplemented("not implemented"))
+        }
+
+        async fn transform_custom_route_response(
+            &self,
+            _req: Request<pb::CustomRouteResponseInput>,
+        ) -> Result<Response<pb::CustomRouteHttpResponse>, Status> {
+            Err(Status::unimplemented("not implemented"))
+        }
     }
 
     struct SlowPlugin;
@@ -369,6 +523,7 @@ mod tests {
             priority: 10,
             timeout_ms: 2000,
             failure_mode: FailureMode::FailClosed,
+            scope: PluginScope::Global,
             hooks: vec![
                 PluginHook::OnRequest,
                 PluginHook::OnResponse,
@@ -517,6 +672,7 @@ mod tests {
                 priority: 1,
                 timeout_ms: 50,
                 failure_mode: FailureMode::FailOpen,
+                scope: PluginScope::Global,
                 hooks: vec![PluginHook::OnRequest],
                 model_filter: vec![],
                 config: serde_json::json!({}),
@@ -543,6 +699,7 @@ mod tests {
                 priority: 2,
                 timeout_ms: 50,
                 failure_mode: FailureMode::FailClosed,
+                scope: PluginScope::Global,
                 hooks: vec![PluginHook::OnRequest],
                 model_filter: vec![],
                 config: serde_json::json!({}),

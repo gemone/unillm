@@ -7,6 +7,64 @@ All notable changes to this project are documented here. The format is based on
 The full design contract lives in [`DESIGN.md`](./DESIGN.md); this file records what each
 release actually shipped.
 
+## [0.3.0] — 2026-12-30
+
+Adds native OpenAI Responses API support (Codex CLI compatible), quick-connect presets for popular
+coding agents and upstream providers, plugin-implemented providers with multi-plugin composition,
+server init/auth onboarding, and security/reliability hardening across the proxy and plugin runtime.
+
+### Added
+
+- **Native OpenAI Responses API (`POST /v1/responses`) & `GET /v1/models`** — inbound parser,
+  JSON response builder with real Unix `created_at` timestamps, streaming SSE encoder
+  (`ResponsesStreamEncoder` with monotonic `sequence_number`, reasoning, text, tool-call,
+  `completed`/`incomplete`, and error events), cross-dialect translation, exact-hash caching,
+  Playground UI support, and OpenAPI docs (verified end-to-end with `codex-cli 0.145.0`).
+- **Quick-connect presets (`presets.rs`)** — `unillm-proxy connect` (alias `client-config`) and
+  `unillm-proxy admin providers preset`, `GET /admin/presets`, Overview **Quick Connect Coding
+  Agents** card, and **Add Provider** preset chips with optional auto-route creation for OpenCode,
+  Codex CLI, Command Code, DeepSeek, Claude Code, OpenAI SDK (Aider/Cline/Cursor/Continue),
+  Ollama, and vLLM. Safe atomic `0o600` file writes with JSON deep-merge and `.bak` backups.
+- **Plugin provider adapters & custom native inbound routes** — extended `unillm.plugin.v1.PluginService`
+  with `ListProviders`, `PrepareProviderRequest`, `TransformProviderResponse`,
+  `TransformProviderStream`, `InvokeProvider`, `InvokeProviderStream`, `ListCustomRoutes`,
+  `HandleCustomRoute`, and `TransformCustomRouteResponse`; plugins convert to any 1 of 3 formats
+  (`openai_chat`, `anthropic`, `canonical`) or execute directly, and expose custom HTTP routes
+  (`Convert` or `Direct`). Includes `custom_provider_plugin` example.
+- **Generic `plugin` provider type & multi-plugin composition** — `provider_type: "plugin"` or
+  `"plugin:<name>"`, ordered `plugins` arrays on both Providers and Routes (SQLite + PostgreSQL
+  migration `0006_provider_route_plugins.sql`), `global`/`scoped` plugin scopes, deduplicated
+  `global -> route.plugins -> provider.plugins` execution order, ordered Web UI pickers, and
+  updated plugin authoring skill docs.
+- **Server init & auth onboarding** — `unillm-proxy init` CLI, updated `scripts/init.sh`,
+  `docs/server-init-guide.md`, and interactive Web UI Setup Guide + Auth Boundary cards.
+
+### Fixed
+
+- **Credential & route isolation** — strip `x-unillm-key` before plugins; reject `?key=` /
+  `?api_key=` on `/admin/*` and all custom plugin routes; block reserved paths and wildcard
+  prefixes (`/`, `/*`, `/a*`, `/u*`, `/h*`, `/v1/*`, `/unillm/*`, `/admin*`, `/ui*`) on custom
+  plugin routes; reject streaming `transform_response` on custom routes.
+- **SSRF, streaming bounds & error propagation** — pin plugin HTTP dispatch to configured
+  `base_url` origin and block internal/loopback/metadata/CGNAT hosts when unpinned; disable HTTP
+  redirects with explicit connect/request timeouts; cap plugin HTTP bodies (32 MiB), error bodies
+  (64 KiB), and NDJSON stream lines (4 MiB); propagate EOF RPC/decode errors; preserve
+  `model_requested`, sanitized inbound `headers`, `response_headers`, and `requires_api_key`.
+- **Reliability & API correctness** — prevent infinite retry loop on keyless plugin 401/429
+  failover; move `ReleaseGuard` into `stream_request` to prevent concurrency slot leaks on
+  cancellation; run cache lookup after provider-plugin `OnRequest` with custom provider
+  attribution; re-resolve and run new route plugins after Phase 1b `model_override`; make
+  `POST /admin/providers` nested key upserts idempotent and reject duplicate batch names; validate
+  Responses `input`, saturate `max_output_tokens`, and omit empty `tools`; lowercase `scope` /
+  `failure_mode` on `PATCH /admin/plugins/{id}`; harden `presets.rs` against newline/control
+  injection, symlink writes, and world-readable `.bak` files; add `--api` to Command Code
+  `cli_command` and return `400` on invalid `wire_api`.
+- **CLI, Web UI & OpenAPI fixes** — fix Anthropic preset `base_url` to `/v1`; fix `CrudCmd::Create`
+  `--json` flag; fix `+ Add Route` button passing `PointerEvent` as `existing`; assign
+  `state.pluginsRuntime` in `loadOverview`; avoid double-escaping in Setup Guide; document
+  `/v1/models`, `/v1/responses`, `/admin/presets`, `/admin/plugins/capabilities`, and
+  `dataBearer` in OpenAPI.
+
 ## [0.2.1] — 2026-12-29
 
 Patch release fixing PostgreSQL usage aggregation decoding and updating dependencies to resolve

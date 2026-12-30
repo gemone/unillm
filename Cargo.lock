@@ -2527,7 +2527,7 @@ checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unillm-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "futures",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "unillm-plugin"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "unillm-proxy"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "axum",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "unillm-storage"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "hex",

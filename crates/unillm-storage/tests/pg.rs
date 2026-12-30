@@ -114,6 +114,7 @@ async fn pg_full_round_trip() {
             provider: "openai".into(),
             native_model: "gpt-4o".into(),
             fallback: vec![],
+            plugins: vec!["pg-p1".into()],
             priority: 0,
             enabled: true,
         })
@@ -194,23 +195,27 @@ async fn pg_full_round_trip() {
             priority: 10,
             timeout_ms: 5000,
             failure_mode: "fail_open".into(),
+            scope: "scoped".into(),
             hooks: vec!["on_request".into()],
             model_filter: vec![],
             config: serde_json::json!({}),
         })
         .await
         .unwrap();
+    assert_eq!(pl.scope, "scoped");
     let pl_u = store
         .update_plugin(
             pl.id,
             UpdatePlugin {
                 enabled: Some(false),
+                scope: Some("global".into()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
     assert!(!pl_u.enabled);
+    assert_eq!(pl_u.scope, "global");
     store.delete_plugin(pl.id).await.unwrap();
 
     // --- providers ---
@@ -218,11 +223,12 @@ async fn pg_full_round_trip() {
     store
         .upsert_provider(NewProvider {
             name: pname.clone(),
-            provider_type: "openai".into(),
-            base_url: "https://example.com/v1".into(),
+            provider_type: "plugin".into(),
+            base_url: String::new(),
             default_headers: HashMap::new(),
             timeout_secs: Some(30),
             max_retries: 2,
+            plugins: vec!["pg-p1".into()],
             enabled: true,
         })
         .await
@@ -232,11 +238,13 @@ async fn pg_full_round_trip() {
             &pname,
             UpdateProvider {
                 enabled: Some(false),
+                plugins: Some(vec!["pg-p1".into(), "pg-p2".into()]),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
     assert!(!pu.enabled);
+    assert_eq!(pu.plugins, vec!["pg-p1", "pg-p2"]);
     store.delete_provider(&pname).await.unwrap();
 }

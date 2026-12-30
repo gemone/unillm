@@ -118,6 +118,7 @@ mod tests {
                 provider: "anthropic".into(),
                 native_model: "claude".into(),
             }],
+            plugins: vec![],
             priority: 0,
             enabled: true,
         };
@@ -136,6 +137,7 @@ mod tests {
             provider: "not-a-provider".into(),
             native_model: "m".into(),
             fallback: vec![],
+            plugins: vec![],
             priority: 0,
             enabled: true,
         };

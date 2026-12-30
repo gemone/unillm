@@ -108,6 +108,10 @@ struct UnillmExamplePlugin;
 #[tonic::async_trait]
 impl pb::plugin_service_server::PluginService for UnillmExamplePlugin {
     type OnStreamEventStream = BoxStream<'static, Result<StreamHookDecision, Status>>;
+    type TransformProviderStreamStream =
+        BoxStream<'static, Result<pb::ProviderStreamChunkOutput, Status>>;
+    type InvokeProviderStreamStream =
+        BoxStream<'static, Result<pb::ProviderStreamChunkOutput, Status>>;
 
     async fn get_metadata(
         &self,
@@ -423,6 +427,69 @@ impl pb::plugin_service_server::PluginService for UnillmExamplePlugin {
                 "true".into(),
             )]),
         }))
+    }
+
+    async fn list_providers(
+        &self,
+        _req: Request<pb::ListProvidersRequest>,
+    ) -> Result<Response<pb::ListProvidersResponse>, Status> {
+        Ok(Response::new(pb::ListProvidersResponse::default()))
+    }
+
+    async fn prepare_provider_request(
+        &self,
+        _req: Request<pb::ProviderRequestInput>,
+    ) -> Result<Response<pb::ProviderRequestPlan>, Status> {
+        Err(Status::unimplemented("not implemented"))
+    }
+
+    async fn transform_provider_response(
+        &self,
+        _req: Request<pb::ProviderResponseInput>,
+    ) -> Result<Response<pb::ProviderResponseOutput>, Status> {
+        Err(Status::unimplemented("not implemented"))
+    }
+
+    async fn transform_provider_stream(
+        &self,
+        _req: Request<Streaming<pb::ProviderStreamChunkInput>>,
+    ) -> Result<Response<Self::TransformProviderStreamStream>, Status> {
+        Err(Status::unimplemented("not implemented"))
+    }
+
+    async fn invoke_provider(
+        &self,
+        _req: Request<pb::ProviderRequestInput>,
+    ) -> Result<Response<pb::ProviderResponseOutput>, Status> {
+        Err(Status::unimplemented("not implemented"))
+    }
+
+    async fn invoke_provider_stream(
+        &self,
+        _req: Request<pb::ProviderRequestInput>,
+    ) -> Result<Response<Self::InvokeProviderStreamStream>, Status> {
+        Err(Status::unimplemented("not implemented"))
+    }
+
+    async fn list_custom_routes(
+        &self,
+        _req: Request<pb::ListCustomRoutesRequest>,
+    ) -> Result<Response<pb::ListCustomRoutesResponse>, Status> {
+        Ok(Response::new(pb::ListCustomRoutesResponse::default()))
+    }
+
+    async fn handle_custom_route(
+        &self,
+        _req: Request<pb::CustomRouteRequest>,
+    ) -> Result<Response<pb::CustomRouteDecision>, Status> {
+        Err(Status::unimplemented("not implemented"))
+    }
+
+    async fn transform_custom_route_response(
+        &self,
+        _req: Request<pb::CustomRouteResponseInput>,
+    ) -> Result<Response<pb::CustomRouteHttpResponse>, Status> {
+        Err(Status::unimplemented("not implemented"))
     }
 }
 

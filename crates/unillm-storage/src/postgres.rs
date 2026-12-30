@@ -102,6 +102,7 @@ fn route_from_row(row: &PgRow) -> Result<RouteRow, StoreError> {
         provider: row.try_get("provider")?,
         native_model: row.try_get("native_model")?,
         fallback: json_col(row, "fallback")?,
+        plugins: json_col(row, "plugins")?,
         priority: row.try_get("priority")?,
         enabled: row.try_get("enabled")?,
     })
@@ -133,6 +134,7 @@ fn provider_from_row(row: &PgRow) -> Result<ProviderRow, StoreError> {
         default_headers: json_col(row, "default_headers")?,
         timeout_secs: row.try_get("timeout_secs")?,
         max_retries: row.try_get("max_retries")?,
+        plugins: json_col(row, "plugins")?,
         enabled: row.try_get("enabled")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
@@ -164,6 +166,7 @@ fn plugin_from_row(row: &PgRow) -> Result<PluginRow, StoreError> {
         priority: row.try_get("priority")?,
         timeout_ms: row.try_get("timeout_ms")?,
         failure_mode: row.try_get("failure_mode")?,
+        scope: row.try_get("scope")?,
         hooks: json_col(row, "hooks")?,
         model_filter: json_col(row, "model_filter")?,
         config: json_col(row, "config")?,
@@ -403,8 +406,8 @@ impl RouteStore for PostgresStore {
         }
         let row = sqlx::query(
             "INSERT INTO routes
-               (alias, tenant_id, provider, native_model, fallback, priority, enabled)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+               (alias, tenant_id, provider, native_model, fallback, plugins, priority, enabled)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              RETURNING *",
         )
         .bind(&new.alias)
@@ -412,6 +415,7 @@ impl RouteStore for PostgresStore {
         .bind(&new.provider)
         .bind(&new.native_model)
         .bind(SqlxJson(&new.fallback))
+        .bind(SqlxJson(&new.plugins))
         .bind(new.priority)
         .bind(new.enabled)
         .fetch_one(&self.pool)
@@ -746,15 +750,16 @@ impl PluginStore for PostgresStore {
         let now = OffsetDateTime::now_utc();
         let row = sqlx::query(
             "INSERT INTO plugins
-               (id, name, endpoint, enabled, priority, timeout_ms, failure_mode, hooks,
+               (id, name, endpoint, enabled, priority, timeout_ms, failure_mode, scope, hooks,
                 model_filter, config, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (name) DO UPDATE SET
                endpoint     = EXCLUDED.endpoint,
                enabled      = EXCLUDED.enabled,
                priority     = EXCLUDED.priority,
                timeout_ms   = EXCLUDED.timeout_ms,
                failure_mode = EXCLUDED.failure_mode,
+               scope        = EXCLUDED.scope,
                hooks        = EXCLUDED.hooks,
                model_filter = EXCLUDED.model_filter,
                config       = EXCLUDED.config,
@@ -768,6 +773,7 @@ impl PluginStore for PostgresStore {
         .bind(new.priority)
         .bind(new.timeout_ms)
         .bind(&new.failure_mode)
+        .bind(&new.scope)
         .bind(SqlxJson(&new.hooks))
         .bind(SqlxJson(&new.model_filter))
         .bind(SqlxJson(&new.config))
@@ -811,6 +817,9 @@ impl PluginStore for PostgresStore {
         if let Some(failure_mode) = &update.failure_mode {
             qb.push(", failure_mode = ").push_bind(failure_mode.clone());
         }
+        if let Some(scope) = &update.scope {
+            qb.push(", scope = ").push_bind(scope.clone());
+        }
         if let Some(hooks) = &update.hooks {
             qb.push(", hooks = ").push_bind(SqlxJson(hooks.clone()));
         }
@@ -853,14 +862,15 @@ impl ProviderStore for PostgresStore {
         let row = sqlx::query(
             "INSERT INTO providers
                (id, name, provider_type, base_url, default_headers, timeout_secs, max_retries,
-                enabled, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                plugins, enabled, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (name) DO UPDATE SET
                provider_type   = EXCLUDED.provider_type,
                base_url        = EXCLUDED.base_url,
                default_headers = EXCLUDED.default_headers,
                timeout_secs    = EXCLUDED.timeout_secs,
                max_retries     = EXCLUDED.max_retries,
+               plugins         = EXCLUDED.plugins,
                enabled         = EXCLUDED.enabled,
                updated_at      = EXCLUDED.updated_at
              RETURNING *",
@@ -872,6 +882,7 @@ impl ProviderStore for PostgresStore {
         .bind(SqlxJson(&new.default_headers))
         .bind(new.timeout_secs)
         .bind(new.max_retries)
+        .bind(SqlxJson(&new.plugins))
         .bind(new.enabled)
         .bind(now)
         .bind(now)
@@ -918,6 +929,9 @@ impl ProviderStore for PostgresStore {
         }
         if let Some(r) = update.max_retries {
             qb.push(", max_retries = ").push_bind(r);
+        }
+        if let Some(plugins) = &update.plugins {
+            qb.push(", plugins = ").push_bind(SqlxJson(plugins.clone()));
         }
         if let Some(enabled) = update.enabled {
             qb.push(", enabled = ").push_bind(enabled);

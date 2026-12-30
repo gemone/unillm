@@ -124,6 +124,8 @@ pub struct RouteRow {
     pub provider: String,
     pub native_model: String,
     pub fallback: Vec<FallbackTarget>,
+    #[serde(default)]
+    pub plugins: Vec<String>,
     pub priority: i32,
     pub enabled: bool,
 }
@@ -136,6 +138,7 @@ pub struct NewRoute {
     pub provider: String,
     pub native_model: String,
     pub fallback: Vec<FallbackTarget>,
+    pub plugins: Vec<String>,
     pub priority: i32,
     pub enabled: bool,
 }
@@ -199,6 +202,8 @@ pub struct ProviderRow {
     pub default_headers: HashMap<String, String>,
     pub timeout_secs: Option<i32>,
     pub max_retries: i32,
+    #[serde(default)]
+    pub plugins: Vec<String>,
     pub enabled: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -215,6 +220,7 @@ pub struct NewProvider {
     pub default_headers: HashMap<String, String>,
     pub timeout_secs: Option<i32>,
     pub max_retries: i32,
+    pub plugins: Vec<String>,
     pub enabled: bool,
 }
 
@@ -231,6 +237,8 @@ pub struct UpdateProvider {
     pub timeout_secs: Option<Option<i32>>,
     #[serde(default)]
     pub max_retries: Option<i32>,
+    #[serde(default)]
+    pub plugins: Option<Vec<String>>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -295,6 +303,7 @@ pub struct PluginRow {
     pub priority: i32,
     pub timeout_ms: i64,
     pub failure_mode: String,
+    pub scope: String,
     pub hooks: Vec<String>,
     pub model_filter: Vec<String>,
     pub config: Value,
@@ -313,6 +322,7 @@ pub struct NewPlugin {
     pub priority: i32,
     pub timeout_ms: i64,
     pub failure_mode: String,
+    pub scope: String,
     pub hooks: Vec<String>,
     pub model_filter: Vec<String>,
     pub config: Value,
@@ -331,6 +341,8 @@ pub struct UpdatePlugin {
     pub timeout_ms: Option<i64>,
     #[serde(default)]
     pub failure_mode: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(default)]
     pub hooks: Option<Vec<String>>,
     #[serde(default)]

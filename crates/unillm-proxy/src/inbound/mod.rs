@@ -5,12 +5,15 @@ use unillm_core::{CoreError, Request};
 
 pub mod anthropic;
 pub mod cc;
+pub mod responses;
 
 /// The inbound wire format of a client request (`DESIGN.md` §10.1, §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     /// `POST /v1/chat/completions` — OpenAI / DeepSeek / OpenRouter.
     OpenaiChat,
+    /// `POST /v1/responses` — OpenAI Responses API (Codex CLI default).
+    OpenaiResponses,
     /// `POST /v1/messages` — Anthropic.
     Anthropic,
     /// Canonical unillm `Request` (`POST /unillm/v1/responses`).
@@ -18,10 +21,11 @@ pub enum Format {
 }
 
 impl Format {
-    /// The storage/log wire string for this format (`openai_chat` / `anthropic` / `unillm`).
+    /// The storage/log wire string for this format (`openai_chat` / `openai_responses` / `anthropic` / `unillm`).
     pub fn wire_name(self) -> &'static str {
         match self {
             Format::OpenaiChat => "openai_chat",
+            Format::OpenaiResponses => "openai_responses",
             Format::Anthropic => "anthropic",
             Format::Unillm => "unillm",
         }
@@ -36,12 +40,17 @@ pub fn detect_format(path: &str, header: Option<&str>, body: &Value) -> Format {
     if path.contains("/messages") {
         return Format::Anthropic;
     }
+    // Check `/unillm/` before `/responses` so canonical `/unillm/v1/responses` is not shadowed.
     if path.contains("/unillm/") {
         return Format::Unillm;
+    }
+    if path.contains("/responses") {
+        return Format::OpenaiResponses;
     }
     if let Some(h) = header {
         return match h {
             "openai_chat" => Format::OpenaiChat,
+            "openai_responses" => Format::OpenaiResponses,
             "anthropic" => Format::Anthropic,
             _ => Format::Unillm,
         };
@@ -64,6 +73,7 @@ pub fn detect_format(path: &str, header: Option<&str>, body: &Value) -> Format {
 pub fn parse_request(format: Format, body: &Value) -> Result<Request, CoreError> {
     match format {
         Format::OpenaiChat => cc::parse_cc_request(body),
+        Format::OpenaiResponses => responses::parse_responses_request(body),
         Format::Anthropic => anthropic::parse_anthropic_request(body),
         Format::Unillm => serde_json::from_value(body.clone()).map_err(|e| CoreError::Serde {
             message: format!("invalid canonical request: {e}"),
@@ -115,6 +125,10 @@ mod tests {
             detect_format("/unillm/v1/responses", None, &json!({})),
             Format::Unillm
         );
+        assert_eq!(
+            detect_format("/v1/responses", None, &json!({})),
+            Format::OpenaiResponses
+        );
     }
 
     #[test]
@@ -126,6 +140,10 @@ mod tests {
         assert_eq!(
             detect_format("/", Some("openai_chat"), &json!({})),
             Format::OpenaiChat
+        );
+        assert_eq!(
+            detect_format("/", Some("openai_responses"), &json!({})),
+            Format::OpenaiResponses
         );
     }
 

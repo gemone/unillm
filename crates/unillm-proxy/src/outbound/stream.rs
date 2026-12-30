@@ -26,6 +26,7 @@ pub trait StreamEncoder: Send {
 pub fn encoder_for(format: Format) -> Box<dyn StreamEncoder> {
     match format {
         Format::OpenaiChat => Box::new(CcStreamEncoder::new()),
+        Format::OpenaiResponses => Box::new(ResponsesStreamEncoder::new()),
         Format::Anthropic => Box::new(AnthropicStreamEncoder::new()),
         // Canonical outbound: each event is serialized verbatim (it is already internally tagged).
         Format::Unillm => Box::new(UnillmStreamEncoder),
@@ -348,6 +349,512 @@ impl StreamEncoder for AnthropicStreamEncoder {
 }
 
 // -------------------------------------------------------------------------------------------------
+// OpenAI Responses API encoder (`POST /v1/responses`, Codex CLI compatible)
+// -------------------------------------------------------------------------------------------------
+
+enum ActiveResponsesItem {
+    Message {
+        item_id: String,
+        output_index: u32,
+        text: String,
+    },
+    Reasoning {
+        item_id: String,
+        output_index: u32,
+        text: String,
+    },
+    FunctionCall {
+        item_id: String,
+        call_id: String,
+        name: String,
+        output_index: u32,
+        arguments: String,
+    },
+}
+
+struct ResponsesStreamEncoder {
+    id: String,
+    model: String,
+    created_emitted: bool,
+    seq: u64,
+    next_output_index: u32,
+    active: Option<ActiveResponsesItem>,
+    done: bool,
+}
+
+impl ResponsesStreamEncoder {
+    fn new() -> Self {
+        Self {
+            id: "resp_0".into(),
+            model: String::new(),
+            created_emitted: false,
+            seq: 0,
+            next_output_index: 0,
+            active: None,
+            done: false,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let s = self.seq;
+        self.seq += 1;
+        s
+    }
+
+    fn shell_response(&self, status: &str) -> Value {
+        json!({
+            "id": self.id,
+            "object": "response",
+            "created_at": super::responses::now_unix_secs(),
+            "status": status,
+            "error": Value::Null,
+            "incomplete_details": Value::Null,
+            "model": self.model,
+            "output": [],
+            "usage": Value::Null,
+        })
+    }
+
+    fn ensure_created(&mut self, out: &mut Vec<String>) {
+        if self.created_emitted {
+            return;
+        }
+        self.created_emitted = true;
+        let seq = self.next_seq();
+        out.push(event_frame(
+            "response.created",
+            &json!({
+                "type": "response.created",
+                "sequence_number": seq,
+                "response": self.shell_response("in_progress"),
+            }),
+        ));
+        let seq = self.next_seq();
+        out.push(event_frame(
+            "response.in_progress",
+            &json!({
+                "type": "response.in_progress",
+                "sequence_number": seq,
+                "response": self.shell_response("in_progress"),
+            }),
+        ));
+    }
+
+    fn open_message(&mut self, out: &mut Vec<String>) {
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let item_id = format!("msg_{output_index}");
+        let seq = self.next_seq();
+        out.push(event_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "sequence_number": seq,
+                "output_index": output_index,
+                "item": {
+                    "id": item_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "in_progress",
+                    "content": [],
+                },
+            }),
+        ));
+        let seq = self.next_seq();
+        out.push(event_frame(
+            "response.content_part.added",
+            &json!({
+                "type": "response.content_part.added",
+                "sequence_number": seq,
+                "item_id": item_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "part": { "type": "output_text", "text": "", "annotations": [] },
+            }),
+        ));
+        self.active = Some(ActiveResponsesItem::Message {
+            item_id,
+            output_index,
+            text: String::new(),
+        });
+    }
+
+    fn open_reasoning(&mut self, out: &mut Vec<String>) {
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let item_id = format!("rs_{output_index}");
+        let seq = self.next_seq();
+        out.push(event_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "sequence_number": seq,
+                "output_index": output_index,
+                "item": {
+                    "id": item_id,
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "summary": [],
+                },
+            }),
+        ));
+        let seq = self.next_seq();
+        out.push(event_frame(
+            "response.reasoning_summary_part.added",
+            &json!({
+                "type": "response.reasoning_summary_part.added",
+                "sequence_number": seq,
+                "item_id": item_id,
+                "output_index": output_index,
+                "summary_index": 0,
+                "part": { "type": "summary_text", "text": "" },
+            }),
+        ));
+        self.active = Some(ActiveResponsesItem::Reasoning {
+            item_id,
+            output_index,
+            text: String::new(),
+        });
+    }
+
+    fn open_function_call(&mut self, call_id: String, name: String, out: &mut Vec<String>) {
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let item_id = format!("fc_{output_index}");
+        let seq = self.next_seq();
+        out.push(event_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "sequence_number": seq,
+                "output_index": output_index,
+                "item": {
+                    "id": item_id,
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": "",
+                    "status": "in_progress",
+                },
+            }),
+        ));
+        self.active = Some(ActiveResponsesItem::FunctionCall {
+            item_id,
+            call_id,
+            name,
+            output_index,
+            arguments: String::new(),
+        });
+    }
+
+    fn close_active(&mut self, out: &mut Vec<String>) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        match active {
+            ActiveResponsesItem::Message {
+                item_id,
+                output_index,
+                text,
+            } => {
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "response.output_text.done",
+                    &json!({
+                        "type": "response.output_text.done",
+                        "sequence_number": seq,
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "text": text,
+                    }),
+                ));
+                let part = json!({ "type": "output_text", "text": text, "annotations": [] });
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "response.content_part.done",
+                    &json!({
+                        "type": "response.content_part.done",
+                        "sequence_number": seq,
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "part": part.clone(),
+                    }),
+                ));
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "response.output_item.done",
+                    &json!({
+                        "type": "response.output_item.done",
+                        "sequence_number": seq,
+                        "output_index": output_index,
+                        "item": {
+                            "id": item_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [part],
+                        },
+                    }),
+                ));
+            }
+            ActiveResponsesItem::Reasoning {
+                item_id,
+                output_index,
+                text,
+            } => {
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "response.reasoning_summary_text.done",
+                    &json!({
+                        "type": "response.reasoning_summary_text.done",
+                        "sequence_number": seq,
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "summary_index": 0,
+                        "text": text,
+                    }),
+                ));
+                let part = json!({ "type": "summary_text", "text": text });
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "response.reasoning_summary_part.done",
+                    &json!({
+                        "type": "response.reasoning_summary_part.done",
+                        "sequence_number": seq,
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "summary_index": 0,
+                        "part": part.clone(),
+                    }),
+                ));
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "response.output_item.done",
+                    &json!({
+                        "type": "response.output_item.done",
+                        "sequence_number": seq,
+                        "output_index": output_index,
+                        "item": {
+                            "id": item_id,
+                            "type": "reasoning",
+                            "status": "completed",
+                            "summary": [part],
+                        },
+                    }),
+                ));
+            }
+            ActiveResponsesItem::FunctionCall {
+                item_id,
+                call_id,
+                name,
+                output_index,
+                arguments,
+            } => {
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "response.function_call_arguments.done",
+                    &json!({
+                        "type": "response.function_call_arguments.done",
+                        "sequence_number": seq,
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "arguments": arguments,
+                    }),
+                ));
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "response.output_item.done",
+                    &json!({
+                        "type": "response.output_item.done",
+                        "sequence_number": seq,
+                        "output_index": output_index,
+                        "item": {
+                            "id": item_id,
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": arguments,
+                            "status": "completed",
+                        },
+                    }),
+                ));
+            }
+        }
+    }
+}
+
+impl StreamEncoder for ResponsesStreamEncoder {
+    fn encode_event(&mut self, event: &StreamEvent) -> Vec<String> {
+        if self.done {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match event {
+            StreamEvent::Created { response } => {
+                if !response.id.is_empty() {
+                    self.id = response.id.clone();
+                }
+                self.model = response.model.clone();
+                self.ensure_created(&mut out);
+            }
+            StreamEvent::OutputItemAdded { item, .. } => {
+                self.ensure_created(&mut out);
+                self.close_active(&mut out);
+                match item {
+                    Item::FunctionCall { id, name, .. } => {
+                        self.open_function_call(id.clone(), name.clone(), &mut out);
+                    }
+                    Item::Reasoning { .. } => self.open_reasoning(&mut out),
+                    _ => self.open_message(&mut out),
+                }
+            }
+            StreamEvent::TextDelta { text } => {
+                self.ensure_created(&mut out);
+                if !matches!(self.active, Some(ActiveResponsesItem::Message { .. })) {
+                    self.close_active(&mut out);
+                    self.open_message(&mut out);
+                }
+                if let Some(ActiveResponsesItem::Message {
+                    item_id,
+                    output_index,
+                    text: acc,
+                }) = self.active.as_mut()
+                {
+                    let item_id = item_id.clone();
+                    let output_index = *output_index;
+                    acc.push_str(text);
+                    let seq = self.next_seq();
+                    out.push(event_frame(
+                        "response.output_text.delta",
+                        &json!({
+                            "type": "response.output_text.delta",
+                            "sequence_number": seq,
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "content_index": 0,
+                            "delta": text,
+                        }),
+                    ));
+                }
+            }
+            StreamEvent::ReasoningDelta { text } => {
+                self.ensure_created(&mut out);
+                if !matches!(self.active, Some(ActiveResponsesItem::Reasoning { .. })) {
+                    self.close_active(&mut out);
+                    self.open_reasoning(&mut out);
+                }
+                if let Some(ActiveResponsesItem::Reasoning {
+                    item_id,
+                    output_index,
+                    text: acc,
+                }) = self.active.as_mut()
+                {
+                    let item_id = item_id.clone();
+                    let output_index = *output_index;
+                    acc.push_str(text);
+                    let seq = self.next_seq();
+                    out.push(event_frame(
+                        "response.reasoning_summary_text.delta",
+                        &json!({
+                            "type": "response.reasoning_summary_text.delta",
+                            "sequence_number": seq,
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "summary_index": 0,
+                            "delta": text,
+                        }),
+                    ));
+                }
+            }
+            StreamEvent::ToolCallDelta {
+                id,
+                name,
+                arguments_delta,
+            } => {
+                self.ensure_created(&mut out);
+                let same_call = matches!(
+                    self.active.as_ref(),
+                    Some(ActiveResponsesItem::FunctionCall { call_id, .. }) if call_id == id
+                );
+                if !same_call {
+                    self.close_active(&mut out);
+                    self.open_function_call(id.clone(), name.clone(), &mut out);
+                }
+                if let Some(ActiveResponsesItem::FunctionCall {
+                    item_id,
+                    output_index,
+                    arguments,
+                    ..
+                }) = self.active.as_mut()
+                {
+                    let item_id = item_id.clone();
+                    let output_index = *output_index;
+                    arguments.push_str(arguments_delta);
+                    let seq = self.next_seq();
+                    out.push(event_frame(
+                        "response.function_call_arguments.delta",
+                        &json!({
+                            "type": "response.function_call_arguments.delta",
+                            "sequence_number": seq,
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "delta": arguments_delta,
+                        }),
+                    ));
+                }
+            }
+            StreamEvent::OutputItemDone { .. } => {
+                self.close_active(&mut out);
+            }
+            StreamEvent::Completed { response } => {
+                if !response.id.is_empty() {
+                    self.id = response.id.clone();
+                }
+                if !response.model.is_empty() {
+                    self.model = response.model.clone();
+                }
+                self.ensure_created(&mut out);
+                self.close_active(&mut out);
+                let built = super::responses::build_responses_response(response);
+                let (ev_name, _) = if built["status"] == "incomplete" {
+                    ("response.incomplete", "incomplete")
+                } else {
+                    ("response.completed", "completed")
+                };
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    ev_name,
+                    &json!({
+                        "type": ev_name,
+                        "sequence_number": seq,
+                        "response": built,
+                    }),
+                ));
+                self.done = true;
+            }
+            StreamEvent::Error { error } => {
+                let seq = self.next_seq();
+                out.push(event_frame(
+                    "error",
+                    &json!({
+                        "type": "error",
+                        "sequence_number": seq,
+                        "error": {
+                            "type": error.kind(),
+                            "message": error.to_string(),
+                        },
+                    }),
+                ));
+                self.done = true;
+            }
+        }
+        out
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
 // Canonical/unillm encoder
 // -------------------------------------------------------------------------------------------------
 
@@ -559,5 +1066,72 @@ mod tests {
                 .any(|s| s.contains("content_block_stop") && s.contains("\"index\":1"))
         );
         assert!(f.iter().any(|s| s.contains("message_stop")));
+    }
+
+    #[test]
+    fn responses_encodes_reasoning_text_tool_and_error_streams() {
+        let mut enc = ResponsesStreamEncoder::new();
+        let f = enc.encode_event(&StreamEvent::Created { response: header() });
+        assert!(f.iter().any(|s| s.contains("event: response.created")));
+        assert!(f.iter().any(|s| s.contains("event: response.in_progress")));
+
+        let f = enc.encode_event(&StreamEvent::ReasoningDelta {
+            text: "plan".into(),
+        });
+        assert!(
+            f.iter()
+                .any(|s| s.contains("event: response.reasoning_summary_text.delta"))
+        );
+
+        let f = enc.encode_event(&StreamEvent::TextDelta {
+            text: "hello".into(),
+        });
+        assert!(
+            f.iter()
+                .any(|s| s.contains("event: response.reasoning_summary_text.done"))
+        );
+        assert!(
+            f.iter()
+                .any(|s| s.contains("event: response.output_text.delta"))
+        );
+
+        let f = enc.encode_event(&StreamEvent::ToolCallDelta {
+            id: "call_1".into(),
+            name: "shell".into(),
+            arguments_delta: "{\"cmd\":\"ls\"}".into(),
+        });
+        assert!(
+            f.iter()
+                .any(|s| s.contains("event: response.output_text.done"))
+        );
+        assert!(
+            f.iter()
+                .any(|s| s.contains("event: response.function_call_arguments.delta"))
+        );
+
+        let f = enc.encode_event(&StreamEvent::Completed {
+            response: completed(),
+        });
+        assert!(
+            f.iter()
+                .any(|s| s.contains("event: response.function_call_arguments.done"))
+        );
+        assert!(f.iter().any(|s| s.contains("event: response.completed")));
+        assert!(
+            enc.encode_event(&StreamEvent::TextDelta {
+                text: "late".into()
+            })
+            .is_empty()
+        );
+
+        let mut err_enc = ResponsesStreamEncoder::new();
+        let ef = err_enc.encode_event(&StreamEvent::Error {
+            error: unillm_core::CoreError::Stream {
+                message: "boom".into(),
+            },
+        });
+        assert_eq!(ef.len(), 1);
+        assert!(ef[0].contains("event: error"));
+        assert!(ef[0].contains("boom"));
     }
 }

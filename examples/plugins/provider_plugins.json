@@ -1,0 +1,31 @@
+[
+  {
+    "id": "custom-provider-example",
+    "name": "custom-provider-example",
+    "endpoint": "http://127.0.0.1:50052",
+    "enabled": true,
+    "priority": 5,
+    "timeout_ms": 5000,
+    "failure_mode": "fail_closed",
+    "scope": "scoped",
+    "hooks": ["provider", "custom_route"],
+    "model_filter": ["*"],
+    "config": {}
+  },
+  {
+    "id": "guardrail-scoped",
+    "name": "guardrail-scoped",
+    "endpoint": "http://127.0.0.1:50051",
+    "enabled": true,
+    "priority": 10,
+    "timeout_ms": 3000,
+    "failure_mode": "fail_closed",
+    "scope": "scoped",
+    "hooks": ["on_request", "on_response", "on_stream_event"],
+    "model_filter": ["*"],
+    "config": {
+      "blocked_terms": ["drop table"],
+      "redact_secrets": true
+    }
+  }
+]

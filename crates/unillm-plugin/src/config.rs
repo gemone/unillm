@@ -40,6 +40,8 @@ pub enum PluginHook {
     OnResponse,
     OnStreamEvent,
     OnError,
+    Provider,
+    CustomRoute,
 }
 
 impl PluginHook {
@@ -49,6 +51,8 @@ impl PluginHook {
             "on_response" => Some(Self::OnResponse),
             "on_stream_event" => Some(Self::OnStreamEvent),
             "on_error" => Some(Self::OnError),
+            "provider" => Some(Self::Provider),
+            "custom_route" => Some(Self::CustomRoute),
             _ => None,
         }
     }
@@ -59,6 +63,37 @@ impl PluginHook {
             Self::OnResponse => "on_response",
             Self::OnStreamEvent => "on_stream_event",
             Self::OnError => "on_error",
+            Self::Provider => "provider",
+            Self::CustomRoute => "custom_route",
+        }
+    }
+}
+
+/// Execution scope for a plugin's lifecycle hooks (`on_request`, `on_response`, `on_stream_event`,
+/// `on_error`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginScope {
+    /// Runs automatically on all requests matching `model_filter` (default).
+    #[default]
+    Global,
+    /// Runs only when explicitly attached to a Provider or Route (or invoked as a provider backend).
+    Scoped,
+}
+
+impl PluginScope {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "global" => Some(Self::Global),
+            "scoped" => Some(Self::Scoped),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Scoped => "scoped",
         }
     }
 }
@@ -95,6 +130,8 @@ pub struct PluginConfig {
     pub timeout_ms: u64,
     #[serde(default)]
     pub failure_mode: FailureMode,
+    #[serde(default)]
+    pub scope: PluginScope,
     #[serde(default = "default_hooks")]
     pub hooks: Vec<PluginHook>,
     /// Empty or `["*"]` matches all models; supports trailing `"*"` prefix matching.
@@ -157,6 +194,7 @@ mod tests {
             priority: 0,
             timeout_ms: 1000,
             failure_mode: FailureMode::FailOpen,
+            scope: PluginScope::Global,
             hooks: vec![PluginHook::OnRequest],
             model_filter: filter.into_iter().map(String::from).collect(),
             config: default_config_obj(),

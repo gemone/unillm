@@ -1,7 +1,8 @@
 # unillm Plugin Examples
 
 Full working Rust reference implementations live in the repository:
-- [`crates/unillm-plugin/examples/unillm_example_plugin.rs`](../../../crates/unillm-plugin/examples/unillm_example_plugin.rs) — implements all 5 RPCs with JSON config
+- [`crates/unillm-plugin/examples/unillm_example_plugin.rs`](../../../crates/unillm-plugin/examples/unillm_example_plugin.rs) — lifecycle hooks (`on_request`, `on_response`, `on_stream_event`, `on_error`) with JSON config
+- [`crates/unillm-plugin/examples/custom_provider_plugin.rs`](../../../crates/unillm-plugin/examples/custom_provider_plugin.rs) — custom-auth/path provider, proprietary-to-OpenAI 3-dialect adapter, keyless direct invoke/stream, and custom native inbound routes
 - [`crates/unillm-plugin/examples/guardrail_plugin.rs`](../../../crates/unillm-plugin/examples/guardrail_plugin.rs) — minimal guardrail example
 - [`examples/plugins/plugins.json`](../../../examples/plugins/plugins.json) — ready-to-use config
 
@@ -242,4 +243,72 @@ curl -i http://127.0.0.1:8080/v1/chat/completions \
   -H "authorization: Bearer $UNILLM_SEED_KEY" \
   -H "content-type: application/json" \
   -d '{"model":"gpt-4o","messages":[{"role":"user","content":"drop table users"}]}'
+```
+
+## 6. Custom Provider Adapter & Native Inbound Route Example
+
+Run the bundled example:
+
+```bash
+PLUGIN_BIND=127.0.0.1:50052 \
+UPSTREAM_BASE_URL=http://127.0.0.1:9000 \
+cargo run -p unillm-plugin --example custom_provider_plugin
+```
+
+Register it with `provider` + `custom_route` hooks:
+
+```bash
+curl -X POST http://127.0.0.1:8080/admin/plugins \
+  -H "authorization: Bearer $UNILLM_ADMIN_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{
+    "name": "custom-provider-example",
+    "endpoint": "http://127.0.0.1:50052",
+    "priority": 5,
+    "timeout_ms": 5000,
+    "failure_mode": "fail_closed",
+    "hooks": ["provider", "custom_route"]
+  }'
+
+# Inspect discovered providers and custom routes
+curl -H "authorization: Bearer $UNILLM_ADMIN_TOKEN" http://127.0.0.1:8080/admin/plugins/capabilities
+
+# Call direct native info route (require_auth = false)
+curl http://127.0.0.1:8080/custom/v1/info
+
+# Call authenticated custom convert route (require_auth = true)
+curl -X POST http://127.0.0.1:8080/custom/v1/generate \
+  -H "authorization: Bearer $UNILLM_SEED_KEY" \
+  -H "content-type: application/json" \
+  -d '{"target_model":"direct-echo-alias","prompt":"hello"}'
+```
+
+## 7. Generic `provider_type: "plugin"` + Multi-Plugin Composition
+
+Create a generic plugin provider that uses `custom-provider-example` as its backend AND runs `guardrail-scoped` as provider middleware, then attach additional scoped plugins on a route:
+
+```bash
+# 1) Create provider with provider_type: "plugin" and multiple attached plugins
+curl -X POST http://127.0.0.1:8080/admin/providers \
+  -H "authorization: Bearer $UNILLM_ADMIN_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{
+    "name": "corp-gateway",
+    "provider_type": "plugin",
+    "base_url": "",
+    "plugins": ["custom-provider-example", "guardrail-scoped"],
+    "enabled": true
+  }'
+
+# 2) Attach multiple plugins to a route (runs global -> route.plugins -> provider.plugins, deduplicated)
+curl -X POST http://127.0.0.1:8080/admin/routes \
+  -H "authorization: Bearer $UNILLM_ADMIN_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{
+    "alias": "corp-chat",
+    "provider": "corp-gateway",
+    "native_model": "direct-echo",
+    "plugins": ["guardrail-scoped"],
+    "enabled": true
+  }'
 ```

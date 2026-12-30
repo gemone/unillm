@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use tokio::sync::{RwLock, mpsc};
 use tonic::Streaming;
 use tonic::transport::{Channel, Endpoint};
@@ -11,11 +13,14 @@ use tonic::transport::{Channel, Endpoint};
 use crate::config::PluginConfig;
 use crate::pb::plugin_service_client::PluginServiceClient;
 use crate::pb::{
-    ErrorHookDecision, ErrorHookInput, PluginMetadataRequest, PluginMetadataResponse,
-    RequestHookDecision, RequestHookInput, ResponseHookDecision, ResponseHookInput,
-    StreamHookDecision, StreamHookInput,
+    CustomRouteDecision, CustomRouteHttpResponse, CustomRouteRequest, CustomRouteResponseInput,
+    CustomRouteSpec, ErrorHookDecision, ErrorHookInput, ListCustomRoutesRequest,
+    ListProvidersRequest, PluginMetadataRequest, PluginMetadataResponse, ProviderPluginSpec,
+    ProviderRequestInput, ProviderRequestPlan, ProviderResponseInput, ProviderResponseOutput,
+    ProviderStreamChunkInput, ProviderStreamChunkOutput, RequestHookDecision, RequestHookInput,
+    ResponseHookDecision, ResponseHookInput, StreamHookDecision, StreamHookInput,
 };
-use crate::{Plugin, PluginError, PluginStreamSession};
+use crate::{Plugin, PluginError, PluginStreamSession, ProviderStreamSession};
 
 /// An external gRPC plugin implementing `unillm.plugin.v1.PluginService`.
 ///
@@ -63,6 +68,13 @@ impl GrpcPlugin {
         *self.channel.write().await = None;
     }
 
+    async fn map_status(&self, status: tonic::Status) -> PluginError {
+        if status.code() == tonic::Code::Unavailable {
+            self.reset_channel().await;
+        }
+        PluginError::Rpc(status.to_string())
+    }
+
     /// Query the plugin's declared metadata (`GetMetadata` RPC).
     pub async fn get_metadata(&self) -> Result<PluginMetadataResponse, PluginError> {
         let mut client = self.client().await?;
@@ -74,12 +86,7 @@ impl GrpcPlugin {
         .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
         match resp {
             Ok(r) => Ok(r.into_inner()),
-            Err(status) => {
-                if status.code() == tonic::Code::Unavailable {
-                    self.reset_channel().await;
-                }
-                Err(PluginError::Rpc(status.to_string()))
-            }
+            Err(status) => Err(self.map_status(status).await),
         }
     }
 }
@@ -100,12 +107,7 @@ impl Plugin for GrpcPlugin {
             .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
         match resp {
             Ok(r) => Ok(r.into_inner()),
-            Err(status) => {
-                if status.code() == tonic::Code::Unavailable {
-                    self.reset_channel().await;
-                }
-                Err(PluginError::Rpc(status.to_string()))
-            }
+            Err(status) => Err(self.map_status(status).await),
         }
     }
 
@@ -119,12 +121,7 @@ impl Plugin for GrpcPlugin {
             .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
         match resp {
             Ok(r) => Ok(r.into_inner()),
-            Err(status) => {
-                if status.code() == tonic::Code::Unavailable {
-                    self.reset_channel().await;
-                }
-                Err(PluginError::Rpc(status.to_string()))
-            }
+            Err(status) => Err(self.map_status(status).await),
         }
     }
 
@@ -146,12 +143,7 @@ impl Plugin for GrpcPlugin {
                 timeout: self.timeout(),
                 timeout_ms: self.config.timeout_ms,
             })),
-            Err(status) => {
-                if status.code() == tonic::Code::Unavailable {
-                    self.reset_channel().await;
-                }
-                Err(PluginError::Rpc(status.to_string()))
-            }
+            Err(status) => Err(self.map_status(status).await),
         }
     }
 
@@ -162,12 +154,158 @@ impl Plugin for GrpcPlugin {
             .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
         match resp {
             Ok(r) => Ok(r.into_inner()),
-            Err(status) => {
-                if status.code() == tonic::Code::Unavailable {
-                    self.reset_channel().await;
-                }
-                Err(PluginError::Rpc(status.to_string()))
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    // --- Provider adapter RPCs ---
+
+    async fn list_providers(&self) -> Result<Vec<ProviderPluginSpec>, PluginError> {
+        let mut client = self.client().await?;
+        let resp = tokio::time::timeout(
+            self.timeout(),
+            client.list_providers(ListProvidersRequest {}),
+        )
+        .await
+        .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => Ok(r.into_inner().providers),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(vec![]),
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    async fn prepare_provider_request(
+        &self,
+        input: ProviderRequestInput,
+    ) -> Result<ProviderRequestPlan, PluginError> {
+        let mut client = self.client().await?;
+        let resp = tokio::time::timeout(self.timeout(), client.prepare_provider_request(input))
+            .await
+            .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => Ok(r.into_inner()),
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    async fn transform_provider_response(
+        &self,
+        input: ProviderResponseInput,
+    ) -> Result<ProviderResponseOutput, PluginError> {
+        let mut client = self.client().await?;
+        let resp = tokio::time::timeout(self.timeout(), client.transform_provider_response(input))
+            .await
+            .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => Ok(r.into_inner()),
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    async fn open_provider_transform_stream(
+        &self,
+    ) -> Result<Box<dyn ProviderStreamSession>, PluginError> {
+        let mut client = self.client().await?;
+        let (tx, mut rx) = mpsc::channel::<ProviderStreamChunkInput>(32);
+        let outbound = async_stream::stream! {
+            while let Some(item) = rx.recv().await {
+                yield item;
             }
+        };
+        let resp = tokio::time::timeout(self.timeout(), client.transform_provider_stream(outbound))
+            .await
+            .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => Ok(Box::new(GrpcProviderStreamSession {
+                tx: Some(tx),
+                inbound: r.into_inner(),
+                timeout: self.timeout(),
+                timeout_ms: self.config.timeout_ms,
+            })),
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    async fn invoke_provider(
+        &self,
+        input: ProviderRequestInput,
+    ) -> Result<ProviderResponseOutput, PluginError> {
+        let mut client = self.client().await?;
+        let resp = tokio::time::timeout(self.timeout(), client.invoke_provider(input))
+            .await
+            .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => Ok(r.into_inner()),
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    async fn invoke_provider_stream(
+        &self,
+        input: ProviderRequestInput,
+    ) -> Result<BoxStream<'static, Result<ProviderStreamChunkOutput, PluginError>>, PluginError>
+    {
+        let mut client = self.client().await?;
+        let resp = tokio::time::timeout(self.timeout(), client.invoke_provider_stream(input))
+            .await
+            .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => {
+                let s = r
+                    .into_inner()
+                    .map(|item| item.map_err(|st| PluginError::Rpc(st.to_string())));
+                Ok(Box::pin(s))
+            }
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    // --- Custom native inbound route RPCs ---
+
+    async fn list_custom_routes(&self) -> Result<Vec<CustomRouteSpec>, PluginError> {
+        let mut client = self.client().await?;
+        let resp = tokio::time::timeout(
+            self.timeout(),
+            client.list_custom_routes(ListCustomRoutesRequest {}),
+        )
+        .await
+        .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => Ok(r.into_inner().routes),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(vec![]),
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    async fn handle_custom_route(
+        &self,
+        input: CustomRouteRequest,
+    ) -> Result<CustomRouteDecision, PluginError> {
+        let mut client = self.client().await?;
+        let resp = tokio::time::timeout(self.timeout(), client.handle_custom_route(input))
+            .await
+            .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => Ok(r.into_inner()),
+            Err(status) => Err(self.map_status(status).await),
+        }
+    }
+
+    async fn transform_custom_route_response(
+        &self,
+        input: CustomRouteResponseInput,
+    ) -> Result<CustomRouteHttpResponse, PluginError> {
+        let mut client = self.client().await?;
+        let resp = tokio::time::timeout(
+            self.timeout(),
+            client.transform_custom_route_response(input),
+        )
+        .await
+        .map_err(|_| PluginError::Timeout(self.config.timeout_ms))?;
+        match resp {
+            Ok(r) => Ok(r.into_inner()),
+            Err(status) => Err(self.map_status(status).await),
         }
     }
 }
@@ -182,6 +320,39 @@ struct GrpcStreamSession {
 #[async_trait]
 impl PluginStreamSession for GrpcStreamSession {
     async fn process(&mut self, input: StreamHookInput) -> Result<StreamHookDecision, PluginError> {
+        let Some(tx) = &self.tx else {
+            return Err(PluginError::StreamClosed);
+        };
+        tokio::time::timeout(self.timeout, tx.send(input))
+            .await
+            .map_err(|_| PluginError::Timeout(self.timeout_ms))?
+            .map_err(|_| PluginError::StreamClosed)?;
+        match tokio::time::timeout(self.timeout, self.inbound.message()).await {
+            Ok(Ok(Some(dec))) => Ok(dec),
+            Ok(Ok(None)) => Err(PluginError::StreamClosed),
+            Ok(Err(status)) => Err(PluginError::Rpc(status.to_string())),
+            Err(_) => Err(PluginError::Timeout(self.timeout_ms)),
+        }
+    }
+
+    async fn close(&mut self) {
+        self.tx.take();
+    }
+}
+
+struct GrpcProviderStreamSession {
+    tx: Option<mpsc::Sender<ProviderStreamChunkInput>>,
+    inbound: Streaming<ProviderStreamChunkOutput>,
+    timeout: Duration,
+    timeout_ms: u64,
+}
+
+#[async_trait]
+impl ProviderStreamSession for GrpcProviderStreamSession {
+    async fn process(
+        &mut self,
+        input: ProviderStreamChunkInput,
+    ) -> Result<ProviderStreamChunkOutput, PluginError> {
         let Some(tx) = &self.tx else {
             return Err(PluginError::StreamClosed);
         };

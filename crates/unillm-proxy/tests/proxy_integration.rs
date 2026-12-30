@@ -12,7 +12,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use unillm_core::retry::RetryPolicy;
 use unillm_core::{Client as CoreClient, ProviderConfig, ProviderId};
 use unillm_plugin::{
-    FailureMode, PluginConfig, PluginHook, PluginManager, pb, serve_plugin_on_listener,
+    FailureMode, Plugin, PluginConfig, PluginError, PluginHook, PluginManager, PluginScope,
+    PluginStreamSession, pb, serve_plugin_on_listener,
 };
 use unillm_proxy::config::RequestLimits;
 use unillm_proxy::metrics::Metrics;
@@ -95,6 +96,7 @@ async fn seed_route(
             provider: provider.into(),
             native_model: native_model.into(),
             fallback,
+            plugins: vec![],
             priority: 0,
             enabled: true,
         })
@@ -595,6 +597,7 @@ async fn db_route_tenant_scoped_overrides_global() {
             provider: "anthropic".into(),
             native_model: "claude".into(),
             fallback: vec![],
+            plugins: vec![],
             priority: 0,
             enabled: true,
         })
@@ -2933,6 +2936,10 @@ struct ProxyTestGrpcPlugin;
 impl pb::plugin_service_server::PluginService for ProxyTestGrpcPlugin {
     type OnStreamEventStream =
         futures::stream::BoxStream<'static, Result<pb::StreamHookDecision, tonic::Status>>;
+    type TransformProviderStreamStream =
+        futures::stream::BoxStream<'static, Result<pb::ProviderStreamChunkOutput, tonic::Status>>;
+    type InvokeProviderStreamStream =
+        futures::stream::BoxStream<'static, Result<pb::ProviderStreamChunkOutput, tonic::Status>>;
 
     async fn get_metadata(
         &self,
@@ -3100,6 +3107,71 @@ impl pb::plugin_service_server::PluginService for ProxyTestGrpcPlugin {
         _req: tonic::Request<pb::ErrorHookInput>,
     ) -> Result<tonic::Response<pb::ErrorHookDecision>, tonic::Status> {
         Ok(tonic::Response::new(pb::ErrorHookDecision::default()))
+    }
+
+    async fn list_providers(
+        &self,
+        _req: tonic::Request<pb::ListProvidersRequest>,
+    ) -> Result<tonic::Response<pb::ListProvidersResponse>, tonic::Status> {
+        Ok(tonic::Response::new(pb::ListProvidersResponse::default()))
+    }
+
+    async fn prepare_provider_request(
+        &self,
+        _req: tonic::Request<pb::ProviderRequestInput>,
+    ) -> Result<tonic::Response<pb::ProviderRequestPlan>, tonic::Status> {
+        Err(tonic::Status::unimplemented("prepare_provider_request"))
+    }
+
+    async fn transform_provider_response(
+        &self,
+        _req: tonic::Request<pb::ProviderResponseInput>,
+    ) -> Result<tonic::Response<pb::ProviderResponseOutput>, tonic::Status> {
+        Err(tonic::Status::unimplemented("transform_provider_response"))
+    }
+
+    async fn transform_provider_stream(
+        &self,
+        _req: tonic::Request<tonic::Streaming<pb::ProviderStreamChunkInput>>,
+    ) -> Result<tonic::Response<Self::TransformProviderStreamStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("transform_provider_stream"))
+    }
+
+    async fn invoke_provider(
+        &self,
+        _req: tonic::Request<pb::ProviderRequestInput>,
+    ) -> Result<tonic::Response<pb::ProviderResponseOutput>, tonic::Status> {
+        Err(tonic::Status::unimplemented("invoke_provider"))
+    }
+
+    async fn invoke_provider_stream(
+        &self,
+        _req: tonic::Request<pb::ProviderRequestInput>,
+    ) -> Result<tonic::Response<Self::InvokeProviderStreamStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("invoke_provider_stream"))
+    }
+
+    async fn list_custom_routes(
+        &self,
+        _req: tonic::Request<pb::ListCustomRoutesRequest>,
+    ) -> Result<tonic::Response<pb::ListCustomRoutesResponse>, tonic::Status> {
+        Ok(tonic::Response::new(pb::ListCustomRoutesResponse::default()))
+    }
+
+    async fn handle_custom_route(
+        &self,
+        _req: tonic::Request<pb::CustomRouteRequest>,
+    ) -> Result<tonic::Response<pb::CustomRouteDecision>, tonic::Status> {
+        Err(tonic::Status::unimplemented("handle_custom_route"))
+    }
+
+    async fn transform_custom_route_response(
+        &self,
+        _req: tonic::Request<pb::CustomRouteResponseInput>,
+    ) -> Result<tonic::Response<pb::CustomRouteHttpResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "transform_custom_route_response",
+        ))
     }
 }
 
@@ -3271,6 +3343,7 @@ async fn grpc_proto_plugin_stream_mutate_and_abort() {
         priority: 1,
         timeout_ms: 3000,
         failure_mode: FailureMode::FailClosed,
+        scope: PluginScope::Global,
         hooks: vec![PluginHook::OnStreamEvent],
         model_filter: vec![],
         config: json!({}),
@@ -3359,6 +3432,7 @@ async fn grpc_plugin_fail_open_vs_fail_closed() {
         priority: 1,
         timeout_ms: 200,
         failure_mode: FailureMode::FailOpen,
+        scope: PluginScope::Global,
         hooks: vec![PluginHook::OnRequest],
         model_filter: vec![],
         config: json!({}),
@@ -3389,6 +3463,7 @@ async fn grpc_plugin_fail_open_vs_fail_closed() {
         priority: 1,
         timeout_ms: 200,
         failure_mode: FailureMode::FailClosed,
+        scope: PluginScope::Global,
         hooks: vec![PluginHook::OnRequest],
         model_filter: vec![],
         config: json!({}),
@@ -3474,6 +3549,7 @@ async fn admin_plugins_runtime_lists_registered_plugins() {
         priority: 5,
         timeout_ms: 2000,
         failure_mode: FailureMode::FailOpen,
+        scope: PluginScope::Global,
         hooks: vec![PluginHook::OnRequest],
         model_filter: vec!["*".into()],
         config: json!({}),
@@ -3812,4 +3888,1644 @@ async fn metrics_token_rate_model_usage_and_runtime_config() {
     assert_eq!(dis.status(), 200);
     let m_off = http().get(format!("{url}/metrics")).send().await.unwrap();
     assert_eq!(m_off.status(), 404);
+}
+
+struct AdapterTestGrpcPlugin {
+    upstream_url: String,
+}
+
+#[tonic::async_trait]
+impl pb::plugin_service_server::PluginService for AdapterTestGrpcPlugin {
+    type OnStreamEventStream =
+        futures::stream::BoxStream<'static, Result<pb::StreamHookDecision, tonic::Status>>;
+    type TransformProviderStreamStream =
+        futures::stream::BoxStream<'static, Result<pb::ProviderStreamChunkOutput, tonic::Status>>;
+    type InvokeProviderStreamStream =
+        futures::stream::BoxStream<'static, Result<pb::ProviderStreamChunkOutput, tonic::Status>>;
+
+    async fn get_metadata(
+        &self,
+        _req: tonic::Request<pb::PluginMetadataRequest>,
+    ) -> Result<tonic::Response<pb::PluginMetadataResponse>, tonic::Status> {
+        Ok(tonic::Response::new(pb::PluginMetadataResponse {
+            name: "adapter-test".into(),
+            version: "0.1.0".into(),
+            description: "provider adapter + custom route integration test plugin".into(),
+            supported_hooks: vec![
+                pb::HookPhase::Provider as i32,
+                pb::HookPhase::CustomRoute as i32,
+            ],
+        }))
+    }
+
+    async fn on_request(
+        &self,
+        _req: tonic::Request<pb::RequestHookInput>,
+    ) -> Result<tonic::Response<pb::RequestHookDecision>, tonic::Status> {
+        Ok(tonic::Response::new(pb::RequestHookDecision {
+            action: Some(pb::request_hook_decision::Action::Pass(
+                pb::PassAction::default(),
+            )),
+        }))
+    }
+
+    async fn on_response(
+        &self,
+        _req: tonic::Request<pb::ResponseHookInput>,
+    ) -> Result<tonic::Response<pb::ResponseHookDecision>, tonic::Status> {
+        Ok(tonic::Response::new(pb::ResponseHookDecision {
+            action: Some(pb::response_hook_decision::Action::Pass(
+                pb::PassAction::default(),
+            )),
+        }))
+    }
+
+    async fn on_stream_event(
+        &self,
+        _req: tonic::Request<tonic::Streaming<pb::StreamHookInput>>,
+    ) -> Result<tonic::Response<Self::OnStreamEventStream>, tonic::Status> {
+        Ok(tonic::Response::new(Box::pin(futures::stream::empty())))
+    }
+
+    async fn on_error(
+        &self,
+        _req: tonic::Request<pb::ErrorHookInput>,
+    ) -> Result<tonic::Response<pb::ErrorHookDecision>, tonic::Status> {
+        Ok(tonic::Response::new(pb::ErrorHookDecision::default()))
+    }
+
+    async fn list_providers(
+        &self,
+        _req: tonic::Request<pb::ListProvidersRequest>,
+    ) -> Result<tonic::Response<pb::ListProvidersResponse>, tonic::Status> {
+        Ok(tonic::Response::new(pb::ListProvidersResponse {
+            providers: vec![
+                pb::ProviderPluginSpec {
+                    name: "corp-adapter".into(),
+                    default_base_url: self.upstream_url.clone(),
+                    default_headers: HashMap::new(),
+                    max_retries: 0,
+                    timeout_secs: Some(15),
+                    description: "custom auth + path + proprietary JSON -> OPENAI_CHAT".into(),
+                    requires_api_key: true,
+                },
+                pb::ProviderPluginSpec {
+                    name: "direct-plugin".into(),
+                    default_base_url: String::new(),
+                    default_headers: HashMap::new(),
+                    max_retries: 0,
+                    timeout_secs: None,
+                    description: "keyless direct invoke returning CANONICAL".into(),
+                    requires_api_key: false,
+                },
+            ],
+        }))
+    }
+
+    async fn prepare_provider_request(
+        &self,
+        req: tonic::Request<pb::ProviderRequestInput>,
+    ) -> Result<tonic::Response<pb::ProviderRequestPlan>, tonic::Status> {
+        let input = req.into_inner();
+        if input.provider_name == "direct-plugin" || input.provider_name == "multi-plugin-prov" {
+            return Ok(tonic::Response::new(pb::ProviderRequestPlan {
+                mode: Some(pb::provider_request_plan::Mode::Direct(
+                    pb::DirectExecutePlan {},
+                )),
+            }));
+        }
+        let mut headers = input.provider_headers;
+        headers.insert("x-custom-auth".into(), format!("Token {}", input.api_key));
+        let oai: Value = serde_json::from_slice(&input.openai_chat_request_json).unwrap();
+        let prompt = oai["messages"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|m| {
+                m["content"].as_str().or_else(|| {
+                    m["content"]
+                        .as_array()
+                        .and_then(|blocks| blocks.iter().find_map(|b| b["text"].as_str()))
+                })
+            })
+            .unwrap_or("");
+        let custom_body = serde_json::to_vec(&json!({
+            "model_id": oai["model"],
+            "prompt_text": prompt,
+        }))
+        .unwrap();
+        Ok(tonic::Response::new(pb::ProviderRequestPlan {
+            mode: Some(pb::provider_request_plan::Mode::Http(
+                pb::HttpDispatchPlan {
+                    method: "POST".into(),
+                    url: "/custom-upstream/infer".into(),
+                    headers,
+                    body: custom_body,
+                    request_format: pb::WireFormat::OpenaiChat as i32,
+                    response_format: pb::WireFormat::OpenaiChat as i32,
+                    transform_response: true,
+                },
+            )),
+        }))
+    }
+
+    async fn transform_provider_response(
+        &self,
+        req: tonic::Request<pb::ProviderResponseInput>,
+    ) -> Result<tonic::Response<pb::ProviderResponseOutput>, tonic::Status> {
+        let input = req.into_inner();
+        let raw: Value = serde_json::from_slice(&input.body).unwrap();
+        let text = raw["answer"].as_str().unwrap_or("");
+        let oai = json!({
+            "id": "corp-1",
+            "object": "chat.completion",
+            "model": "corp-model-1",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": text },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10 }
+        });
+        Ok(tonic::Response::new(pb::ProviderResponseOutput {
+            status_code: input.status_code,
+            format: pb::WireFormat::OpenaiChat as i32,
+            payload_json: serde_json::to_vec(&oai).unwrap(),
+            response_headers: HashMap::new(),
+            error_message: None,
+            retry_after_ms: None,
+        }))
+    }
+
+    async fn transform_provider_stream(
+        &self,
+        _req: tonic::Request<tonic::Streaming<pb::ProviderStreamChunkInput>>,
+    ) -> Result<tonic::Response<Self::TransformProviderStreamStream>, tonic::Status> {
+        Ok(tonic::Response::new(Box::pin(futures::stream::empty())))
+    }
+
+    async fn invoke_provider(
+        &self,
+        req: tonic::Request<pb::ProviderRequestInput>,
+    ) -> Result<tonic::Response<pb::ProviderResponseOutput>, tonic::Status> {
+        let input = req.into_inner();
+        let resp = unillm_core::Response {
+            id: "direct-resp-1".into(),
+            model: "direct-m".into(),
+            provider: ProviderId::Openai,
+            output: vec![unillm_core::Item::Message {
+                role: unillm_core::Role::Assistant,
+                content: unillm_core::Content::Text(format!(
+                    "hello-from-direct:{}",
+                    input.provider_name
+                )),
+            }],
+            stop_reason: unillm_core::StopReason::EndTurn,
+            usage: unillm_core::Usage {
+                input_tokens: 2,
+                output_tokens: 3,
+                ..unillm_core::Usage::zero()
+            },
+        };
+        Ok(tonic::Response::new(pb::ProviderResponseOutput {
+            status_code: 200,
+            format: pb::WireFormat::Canonical as i32,
+            payload_json: serde_json::to_vec(&resp).unwrap(),
+            response_headers: HashMap::new(),
+            error_message: None,
+            retry_after_ms: None,
+        }))
+    }
+
+    async fn invoke_provider_stream(
+        &self,
+        _req: tonic::Request<pb::ProviderRequestInput>,
+    ) -> Result<tonic::Response<Self::InvokeProviderStreamStream>, tonic::Status> {
+        let final_resp = unillm_core::Response {
+            id: "direct-s1".into(),
+            model: "direct-m".into(),
+            provider: ProviderId::Openai,
+            output: vec![unillm_core::Item::Message {
+                role: unillm_core::Role::Assistant,
+                content: unillm_core::Content::Text("chunk-1 chunk-2".into()),
+            }],
+            stop_reason: unillm_core::StopReason::EndTurn,
+            usage: unillm_core::Usage::zero(),
+        };
+        let evs = vec![
+            unillm_core::stream::StreamEvent::Created {
+                response: unillm_core::stream::ResponseHeader {
+                    id: "direct-s1".into(),
+                    model: "direct-m".into(),
+                    provider: ProviderId::Openai,
+                    input_usage: None,
+                },
+            },
+            unillm_core::stream::StreamEvent::TextDelta {
+                text: "chunk-1 ".into(),
+            },
+            unillm_core::stream::StreamEvent::TextDelta {
+                text: "chunk-2".into(),
+            },
+            unillm_core::stream::StreamEvent::Completed {
+                response: final_resp,
+            },
+        ];
+        let items: Vec<Result<pb::ProviderStreamChunkOutput, tonic::Status>> = evs
+            .into_iter()
+            .enumerate()
+            .map(|(i, ev)| {
+                let is_done = matches!(ev, unillm_core::stream::StreamEvent::Completed { .. });
+                Ok(pb::ProviderStreamChunkOutput {
+                    sequence: (i + 1) as u64,
+                    format: pb::WireFormat::Canonical as i32,
+                    sse_event: String::new(),
+                    payload_json: serde_json::to_vec(&ev).unwrap(),
+                    is_done,
+                    drop: false,
+                    error_message: None,
+                })
+            })
+            .collect();
+        Ok(tonic::Response::new(Box::pin(futures::stream::iter(items))))
+    }
+
+    async fn list_custom_routes(
+        &self,
+        _req: tonic::Request<pb::ListCustomRoutesRequest>,
+    ) -> Result<tonic::Response<pb::ListCustomRoutesResponse>, tonic::Status> {
+        Ok(tonic::Response::new(pb::ListCustomRoutesResponse {
+            routes: vec![
+                pb::CustomRouteSpec {
+                    method: "POST".into(),
+                    path_prefix: "/custom/v1/generate".into(),
+                    require_auth: true,
+                    description: "custom convert route".into(),
+                },
+                pb::CustomRouteSpec {
+                    method: "GET".into(),
+                    path_prefix: "/custom/v1/info".into(),
+                    require_auth: false,
+                    description: "public direct route".into(),
+                },
+                pb::CustomRouteSpec {
+                    method: "POST".into(),
+                    path_prefix: "/custom/v1/unauthed-convert".into(),
+                    require_auth: false,
+                    description: "must be rejected on Convert action".into(),
+                },
+            ],
+        }))
+    }
+
+    async fn handle_custom_route(
+        &self,
+        req: tonic::Request<pb::CustomRouteRequest>,
+    ) -> Result<tonic::Response<pb::CustomRouteDecision>, tonic::Status> {
+        let r = req.into_inner();
+        let ctx_headers = r.context.as_ref().map(|c| &c.headers);
+        if let Some(hdrs) = ctx_headers {
+            assert!(!hdrs.contains_key("authorization"));
+            assert!(!hdrs.contains_key("x-api-key"));
+        }
+        if r.path == "/custom/v1/info" {
+            return Ok(tonic::Response::new(pb::CustomRouteDecision {
+                action: Some(pb::custom_route_decision::Action::Direct(
+                    pb::CustomRouteHttpResponse {
+                        status_code: 200,
+                        headers: HashMap::from([("x-custom-direct".into(), "yes".into())]),
+                        body: serde_json::to_vec(&json!({"info": "ok"})).unwrap(),
+                    },
+                )),
+            }));
+        }
+        let body: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
+        let oai_req = json!({
+            "model": body["target_model"].as_str().unwrap_or("direct-alias"),
+            "messages": [{ "role": "user", "content": body["prompt"].as_str().unwrap_or("hi") }],
+        });
+        Ok(tonic::Response::new(pb::CustomRouteDecision {
+            action: Some(pb::custom_route_decision::Action::Convert(
+                pb::CustomRouteConvertAction {
+                    request_format: pb::WireFormat::OpenaiChat as i32,
+                    request_json: serde_json::to_vec(&oai_req).unwrap(),
+                    response_format: pb::WireFormat::OpenaiChat as i32,
+                    transform_response: true,
+                    metadata_mutations: HashMap::new(),
+                },
+            )),
+        }))
+    }
+
+    async fn transform_custom_route_response(
+        &self,
+        req: tonic::Request<pb::CustomRouteResponseInput>,
+    ) -> Result<tonic::Response<pb::CustomRouteHttpResponse>, tonic::Status> {
+        let r = req.into_inner();
+        let oai: Value = serde_json::from_slice(&r.payload_json).unwrap();
+        let text = oai["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("");
+        Ok(tonic::Response::new(pb::CustomRouteHttpResponse {
+            status_code: 200,
+            headers: HashMap::from([("x-custom-converted".into(), "1".into())]),
+            body: serde_json::to_vec(&json!({"wrapped_reply": text})).unwrap(),
+        }))
+    }
+}
+
+async fn start_adapter_fixture(
+    upstream_url: String,
+) -> (String, String, Arc<unillm_storage::SqliteStore>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_plugin_on_listener(listener, AdapterTestGrpcPlugin { upstream_url }).await;
+    });
+
+    let plugin_manager = Arc::new(PluginManager::new());
+    let providers = Arc::new(ProviderRegistry::with_plugins(
+        CooldownConfig::default(),
+        plugin_manager.clone(),
+    ));
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    let url = start_proxy_full(providers, plugin_manager, store.clone(), Some("adm".into())).await;
+
+    // Register plugin via admin API so hot sync discovers providers + custom routes.
+    let reg = http()
+        .post(format!("{url}/admin/plugins"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "name": "adapter-test",
+            "endpoint": format!("http://{plugin_addr}"),
+            "enabled": true,
+            "priority": 1,
+            "timeout_ms": 3000,
+            "failure_mode": "fail_closed",
+            "hooks": ["provider", "custom_route"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 200);
+
+    (url, secret, store)
+}
+
+#[tokio::test]
+async fn plugin_provider_custom_auth_path_and_3dialect_conversion() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/custom-upstream/infer"))
+        .and(wiremock::matchers::header(
+            "x-custom-auth",
+            "Token sk-corp-1",
+        ))
+        .and(body_string_contains("\"prompt_text\":\"hello-3dialect\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "answer": "translated-reply",
+            "model_id": "corp-model-1"
+        })))
+        .mount(&server)
+        .await;
+
+    let (url, secret, store) = start_adapter_fixture(server.uri()).await;
+
+    // Verify capability discovery endpoint lists plugin provider & custom routes.
+    let caps: Value = http()
+        .get(format!("{url}/admin/plugins/capabilities"))
+        .header("authorization", "Bearer adm")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        caps["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "corp-adapter")
+    );
+    assert!(
+        caps["custom_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path_prefix"] == "/custom/v1/generate")
+    );
+
+    // Attach an API key to the plugin-discovered provider & create a route alias.
+    let add_key = http()
+        .post(format!("{url}/admin/providers/corp-adapter/keys"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "name": "primary",
+            "api_key": "sk-corp-1",
+            "weight": 1.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_key.status(), 201);
+    seed_route(&store, "corp-alias", "corp-adapter", "corp-model-1", vec![]).await;
+
+    // 1) OpenAI Chat inbound -> OpenAI Chat outbound
+    let oai_resp: Value = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "corp-alias",
+            "messages": [{ "role": "user", "content": "hello-3dialect" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        oai_resp["choices"][0]["message"]["content"],
+        "translated-reply"
+    );
+
+    // 2) Anthropic inbound -> Anthropic outbound (auto-converted from plugin's OPENAI_CHAT output)
+    let ant_resp: Value = http()
+        .post(format!("{url}/v1/messages"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "corp-alias",
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "hello-3dialect" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ant_resp["content"][0]["text"], "translated-reply");
+
+    // 3) Canonical unillm inbound -> Canonical outbound
+    let uni_resp: Value = http()
+        .post(format!("{url}/unillm/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "corp-alias",
+            "input": [{ "type": "message", "role": "user", "content": "hello-3dialect" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(uni_resp["output"][0]["content"], "translated-reply");
+}
+
+#[tokio::test]
+async fn plugin_provider_direct_invoke_non_stream_and_stream() {
+    let (url, secret, store) = start_adapter_fixture("http://127.0.0.1:9".into()).await;
+    seed_route(&store, "direct-alias", "direct-plugin", "direct-m", vec![]).await;
+
+    // Keyless non-stream direct invoke
+    let resp: Value = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "direct-alias",
+            "messages": [{ "role": "user", "content": "ping" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp["choices"][0]["message"]["content"],
+        "hello-from-direct:direct-plugin"
+    );
+
+    // Keyless streaming direct invoke (translated to OpenAI SSE)
+    let sse_text = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "direct-alias",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "ping" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sse_text.contains("chunk-1 "));
+    assert!(sse_text.contains("chunk-2"));
+}
+
+#[tokio::test]
+async fn plugin_custom_native_inbound_route_convert_and_direct() {
+    let (url, secret, store) = start_adapter_fixture("http://127.0.0.1:9".into()).await;
+    seed_route(&store, "direct-alias", "direct-plugin", "direct-m", vec![]).await;
+
+    // 1) Public direct native route
+    let info_resp = http()
+        .get(format!("{url}/custom/v1/info"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status(), 200);
+    assert_eq!(info_resp.headers().get("x-custom-direct").unwrap(), "yes");
+    let info_json: Value = info_resp.json().await.unwrap();
+    assert_eq!(info_json["info"], "ok");
+
+    // 2) Auth-gated convert route rejects missing auth
+    let unauth = http()
+        .post(format!("{url}/custom/v1/generate"))
+        .json(&json!({"target_model": "direct-alias", "prompt": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // 3) Unauthenticated route attempting Convert action is blocked with 403
+    let blocked = http()
+        .post(format!("{url}/custom/v1/unauthed-convert"))
+        .json(&json!({"target_model": "direct-alias", "prompt": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 403);
+
+    // 4) Authenticated convert route runs full pipeline and transforms response back
+    let conv_resp = http()
+        .post(format!("{url}/custom/v1/generate"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({"target_model": "direct-alias", "prompt": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conv_resp.status(), 200);
+    assert_eq!(conv_resp.headers().get("x-custom-converted").unwrap(), "1");
+    let conv_json: Value = conv_resp.json().await.unwrap();
+    assert_eq!(
+        conv_json["wrapped_reply"],
+        "hello-from-direct:direct-plugin"
+    );
+}
+
+struct TraceStreamSession {
+    name: String,
+    log: Arc<tokio::sync::Mutex<Vec<String>>>,
+}
+
+#[tonic::async_trait]
+impl PluginStreamSession for TraceStreamSession {
+    async fn process(
+        &mut self,
+        input: pb::StreamHookInput,
+    ) -> Result<pb::StreamHookDecision, PluginError> {
+        self.log
+            .lock()
+            .await
+            .push(format!("stream:{}:{}", self.name, input.sequence));
+        let action = if let Some(t) = input.text_delta {
+            pb::stream_hook_decision::Action::Mutate(pb::MutateStreamEventAction {
+                canonical_event_json: None,
+                text_delta_override: Some(t.to_uppercase()),
+                reasoning_delta_override: None,
+            })
+        } else {
+            pb::stream_hook_decision::Action::Pass(pb::PassAction::default())
+        };
+        Ok(pb::StreamHookDecision {
+            sequence: input.sequence,
+            action: Some(action),
+        })
+    }
+
+    async fn close(&mut self) {}
+}
+
+struct TracePlugin {
+    name: String,
+    log: Arc<tokio::sync::Mutex<Vec<String>>>,
+}
+
+#[tonic::async_trait]
+impl Plugin for TracePlugin {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn on_request(
+        &self,
+        _input: pb::RequestHookInput,
+    ) -> Result<pb::RequestHookDecision, PluginError> {
+        self.log.lock().await.push(format!("req:{}", self.name));
+        let mut header_mutations = HashMap::new();
+        header_mutations.insert(format!("x-req-{}", self.name), "1".into());
+        Ok(pb::RequestHookDecision {
+            action: Some(pb::request_hook_decision::Action::Pass(pb::PassAction {
+                metadata_mutations: HashMap::new(),
+                header_mutations,
+            })),
+        })
+    }
+
+    async fn on_response(
+        &self,
+        _input: pb::ResponseHookInput,
+    ) -> Result<pb::ResponseHookDecision, PluginError> {
+        self.log.lock().await.push(format!("resp:{}", self.name));
+        let mut header_mutations = HashMap::new();
+        header_mutations.insert(format!("x-resp-{}", self.name), "1".into());
+        Ok(pb::ResponseHookDecision {
+            action: Some(pb::response_hook_decision::Action::Pass(pb::PassAction {
+                metadata_mutations: HashMap::new(),
+                header_mutations,
+            })),
+        })
+    }
+
+    async fn open_stream(&self) -> Result<Box<dyn PluginStreamSession>, PluginError> {
+        Ok(Box::new(TraceStreamSession {
+            name: self.name.clone(),
+            log: self.log.clone(),
+        }))
+    }
+}
+
+fn trace_cfg(
+    name: &str,
+    priority: i32,
+    scope: PluginScope,
+    hooks: Vec<PluginHook>,
+) -> PluginConfig {
+    PluginConfig {
+        id: name.into(),
+        name: name.into(),
+        endpoint: "native".into(),
+        enabled: true,
+        priority,
+        timeout_ms: 2000,
+        failure_mode: FailureMode::FailClosed,
+        scope,
+        hooks,
+        model_filter: vec![],
+        config: json!({}),
+    }
+}
+
+#[tokio::test]
+async fn multi_plugin_on_route_and_provider_scoped_and_dedup() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("ok-reply")))
+        .mount(&server)
+        .await;
+
+    let log = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let pm = Arc::new(PluginManager::new());
+    let hooks_rr = vec![PluginHook::OnRequest, PluginHook::OnResponse];
+
+    pm.register_native(
+        trace_cfg("global-p0", 1, PluginScope::Global, hooks_rr.clone()),
+        Arc::new(TracePlugin {
+            name: "global-p0".into(),
+            log: log.clone(),
+        }),
+    )
+    .await;
+    for (name, prio) in [("scoped-r1", 2), ("scoped-r2", 3), ("scoped-p3", 4)] {
+        pm.register_native(
+            trace_cfg(name, prio, PluginScope::Scoped, hooks_rr.clone()),
+            Arc::new(TracePlugin {
+                name: name.into(),
+                log: log.clone(),
+            }),
+        )
+        .await;
+    }
+
+    let providers = Arc::new(ProviderRegistry::with_plugins(
+        CooldownConfig::default(),
+        pm.clone(),
+    ));
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    let url = start_proxy_full(providers, pm, store, Some("adm".into())).await;
+
+    // Provider B (no plugins) + Route B (no plugins)
+    assert_eq!(
+        http()
+            .post(format!("{url}/admin/providers"))
+            .header("authorization", "Bearer adm")
+            .json(&json!({
+                "name": "prov-plain",
+                "provider_type": "openai",
+                "base_url": server.uri(),
+                "keys": [{ "name": "k", "api_key": "sk-plain", "weight": 1.0 }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http()
+            .post(format!("{url}/admin/routes"))
+            .header("authorization", "Bearer adm")
+            .json(&json!({
+                "alias": "model-plain",
+                "provider": "prov-plain",
+                "native_model": "gpt-4o"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 1) Unrelated route/provider runs ONLY global-p0
+    let r_plain = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "model-plain",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_plain.status(), 200);
+    assert_eq!(r_plain.headers().get("x-resp-global-p0").unwrap(), "1");
+    assert!(r_plain.headers().get("x-resp-scoped-r1").is_none());
+    assert!(r_plain.headers().get("x-resp-scoped-p3").is_none());
+    assert_eq!(*log.lock().await, vec!["req:global-p0", "resp:global-p0"]);
+    log.lock().await.clear();
+
+    // Provider A attaches ["scoped-p3", "scoped-r2"], Route A attaches ["scoped-r1", "scoped-r2"].
+    // Overlapping "scoped-r2" must run exactly ONCE per hook in order: global -> route -> provider.
+    assert_eq!(
+        http()
+            .post(format!("{url}/admin/providers"))
+            .header("authorization", "Bearer adm")
+            .json(&json!({
+                "name": "prov-multi",
+                "provider_type": "openai",
+                "base_url": server.uri(),
+                "plugins": ["scoped-p3", "scoped-r2"],
+                "keys": [{ "name": "k", "api_key": "sk-multi", "weight": 1.0 }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http()
+            .post(format!("{url}/admin/routes"))
+            .header("authorization", "Bearer adm")
+            .json(&json!({
+                "alias": "model-multi",
+                "provider": "prov-multi",
+                "native_model": "gpt-4o",
+                "plugins": ["scoped-r1", "scoped-r2"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let r_multi = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "model-multi",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_multi.status(), 200);
+    for hdr in [
+        "x-resp-global-p0",
+        "x-resp-scoped-r1",
+        "x-resp-scoped-r2",
+        "x-resp-scoped-p3",
+    ] {
+        assert_eq!(r_multi.headers().get(hdr).unwrap(), "1", "missing {hdr}");
+    }
+    assert_eq!(
+        *log.lock().await,
+        vec![
+            "req:global-p0",
+            "req:scoped-r1",
+            "req:scoped-r2",
+            "req:scoped-p3",
+            "resp:global-p0",
+            "resp:scoped-r1",
+            "resp:scoped-r2",
+            "resp:scoped-p3",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn generic_plugin_provider_type_with_multi_plugins() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_plugin_on_listener(
+            listener,
+            AdapterTestGrpcPlugin {
+                upstream_url: "http://127.0.0.1:9".into(),
+            },
+        )
+        .await;
+    });
+
+    let log = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let pm = Arc::new(PluginManager::new());
+    pm.register_native(
+        trace_cfg(
+            "scoped-mw",
+            20,
+            PluginScope::Scoped,
+            vec![
+                PluginHook::OnRequest,
+                PluginHook::OnResponse,
+                PluginHook::OnStreamEvent,
+            ],
+        ),
+        Arc::new(TracePlugin {
+            name: "scoped-mw".into(),
+            log: log.clone(),
+        }),
+    )
+    .await;
+
+    let providers = Arc::new(ProviderRegistry::with_plugins(
+        CooldownConfig::default(),
+        pm.clone(),
+    ));
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    let url = start_proxy_full(providers, pm, store, Some("adm".into())).await;
+
+    // Register adapter plugin with scope = "scoped".
+    let reg = http()
+        .post(format!("{url}/admin/plugins"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "name": "adapter-test",
+            "endpoint": format!("http://{plugin_addr}"),
+            "enabled": true,
+            "priority": 1,
+            "timeout_ms": 3000,
+            "failure_mode": "fail_closed",
+            "scope": "scoped",
+            "hooks": ["provider"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 200);
+
+    // Create a generic provider_type: "plugin" provider with multiple attached plugins.
+    let prov = http()
+        .post(format!("{url}/admin/providers"))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "name": "multi-plugin-prov",
+            "provider_type": "plugin",
+            "base_url": "",
+            "plugins": ["adapter-test", "scoped-mw"],
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prov.status(), 200);
+    let prov_json: Value = prov.json().await.unwrap();
+    assert_eq!(prov_json["provider_type"], "plugin");
+    assert_eq!(prov_json["plugins"], json!(["adapter-test", "scoped-mw"]));
+
+    assert_eq!(
+        http()
+            .post(format!("{url}/admin/routes"))
+            .header("authorization", "Bearer adm")
+            .json(&json!({
+                "alias": "mp-alias",
+                "provider": "multi-plugin-prov",
+                "native_model": "direct-m"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 1) Non-stream through generic plugin provider + scoped-mw
+    let r = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "mp-alias",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers().get("x-resp-scoped-mw").unwrap(), "1");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "hello-from-direct:multi-plugin-prov"
+    );
+    assert_eq!(*log.lock().await, vec!["req:scoped-mw", "resp:scoped-mw"]);
+    log.lock().await.clear();
+
+    // 2) Streaming through generic plugin provider + scoped-mw (uppercase mutation!)
+    let sse = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "mp-alias",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        sse.contains("CHUNK-1 ") && sse.contains("CHUNK-2"),
+        "expected stream mutated by scoped-mw: {sse}"
+    );
+    let logged = log.lock().await.clone();
+    assert!(logged.iter().any(|x| x == "req:scoped-mw"));
+    assert!(logged.iter().any(|x| x.starts_with("stream:scoped-mw:")));
+}
+
+#[tokio::test]
+async fn openai_responses_inbound_non_stream_text_and_tools_cross_dialect() {
+    let oai_upstream = MockServer::start().await;
+    // Turn 1: text reply
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("hello-responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("responses-text-ok")))
+        .mount(&oai_upstream)
+        .await;
+    // Turn 3 (registered before Turn 2 because Turn 3's history also contains `list-files` + `shell`)
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("\"role\":\"tool\""))
+        .and(body_string_contains("Cargo.toml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("saw-cargo-toml")))
+        .mount(&oai_upstream)
+        .await;
+    // Turn 2: flat tools -> CC tool_calls
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("\"name\":\"shell\""))
+        .and(body_string_contains("list-files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-tool",
+            "model": "gpt-5.3-codex",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_shell_1",
+                        "type": "function",
+                        "function": { "name": "shell", "arguments": "{\"cmd\":\"ls\"}" }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        })))
+        .mount(&oai_upstream)
+        .await;
+
+    let ant_upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_ant_1",
+            "model": "claude-sonnet-4-6",
+            "content": [{ "type": "text", "text": "from-anthropic-as-responses" }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 7, "output_tokens": 4 }
+        })))
+        .mount(&ant_upstream)
+        .await;
+
+    let mut clients = HashMap::new();
+    clients.insert(
+        ProviderId::Openai,
+        client_for(ProviderId::Openai, oai_upstream.uri()),
+    );
+    clients.insert(
+        ProviderId::Anthropic,
+        client_for(ProviderId::Anthropic, ant_upstream.uri()),
+    );
+    let (url, secret) = authed_proxy(
+        clients,
+        &[
+            ("codex", "openai", "gpt-5.3-codex"),
+            ("claude-codex", "anthropic", "claude-sonnet-4-6"),
+        ],
+    )
+    .await;
+
+    // 1) Plain text /v1/responses -> OpenAI CC backend
+    let r1: Value = http()
+        .post(format!("{url}/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "codex",
+            "instructions": "Be concise",
+            "input": "hello-responses",
+            "max_output_tokens": 64
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["object"], "response");
+    assert_eq!(r1["status"], "completed");
+    assert_eq!(r1["output"][0]["type"], "message");
+    assert_eq!(r1["output"][0]["content"][0]["text"], "responses-text-ok");
+
+    // 2) Multi-turn Codex tool loop via /v1/responses
+    let r2: Value = http()
+        .post(format!("{url}/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "codex",
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "list-files" }] }],
+            "tools": [{ "type": "function", "name": "shell", "description": "run", "parameters": { "type": "object" } }],
+            "tool_choice": { "type": "function", "name": "shell" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["output"][0]["type"], "function_call");
+    assert_eq!(r2["output"][0]["call_id"], "call_shell_1");
+    assert_eq!(r2["output"][0]["name"], "shell");
+
+    let r3: Value = http()
+        .post(format!("{url}/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "codex",
+            "input": [
+                { "role": "user", "content": [{ "type": "input_text", "text": "list-files" }] },
+                r2["output"][0].clone(),
+                { "type": "function_call_output", "call_id": "call_shell_1", "output": "Cargo.toml" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["output"][0]["content"][0]["text"], "saw-cargo-toml");
+
+    // 3) Cross-dialect: /v1/responses -> Anthropic backend
+    let r4: Value = http()
+        .post(format!("{url}/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "claude-codex",
+            "input": "hi claude"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r4["object"], "response");
+    assert_eq!(
+        r4["output"][0]["content"][0]["text"],
+        "from-anthropic-as-responses"
+    );
+
+    // 4) Outbound override header: /v1/chat/completions -> openai_responses
+    let r5: Value = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .header("x-unillm-response-format", "openai_responses")
+        .json(&json!({
+            "model": "codex",
+            "messages": [{ "role": "user", "content": "hello-responses" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r5["object"], "response");
+    assert_eq!(r5["output"][0]["content"][0]["text"], "responses-text-ok");
+}
+
+#[tokio::test]
+async fn openai_responses_inbound_stream_text_reasoning_and_tool_call() {
+    let upstream = MockServer::start().await;
+    let sse_reasoning_text = concat!(
+        "data: {\"id\":\"s1\",\"model\":\"gpt-5.3-codex\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think-\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"s1\",\"model\":\"gpt-5.3-codex\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ans-\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"s1\",\"model\":\"gpt-5.3-codex\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"s1\",\"model\":\"gpt-5.3-codex\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("reason-stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_reasoning_text),
+        )
+        .mount(&upstream)
+        .await;
+
+    let sse_tool = concat!(
+        "data: {\"id\":\"s2\",\"model\":\"gpt-5.3-codex\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"s2\",\"model\":\"gpt-5.3-codex\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"s2\",\"model\":\"gpt-5.3-codex\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":4}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("tool-stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_tool),
+        )
+        .mount(&upstream)
+        .await;
+
+    let mut clients = HashMap::new();
+    clients.insert(
+        ProviderId::Openai,
+        client_for(ProviderId::Openai, upstream.uri()),
+    );
+    let (url, secret) = authed_proxy(clients, &[("codex", "openai", "gpt-5.3-codex")]).await;
+
+    // 1) Reasoning + text stream
+    let r1 = http()
+        .post(format!("{url}/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({ "model": "codex", "input": "reason-stream", "stream": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let body1 = r1.text().await.unwrap();
+    assert!(body1.contains("event: response.created"), "{body1}");
+    assert!(
+        body1.contains("event: response.reasoning_summary_text.delta"),
+        "{body1}"
+    );
+    assert!(body1.contains("think-"), "{body1}");
+    assert!(
+        body1.contains("event: response.output_text.delta"),
+        "{body1}"
+    );
+    assert!(body1.contains("ans-"), "{body1}");
+    assert!(body1.contains("event: response.completed"), "{body1}");
+
+    // 2) Tool call stream
+    let r2 = http()
+        .post(format!("{url}/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({ "model": "codex", "input": "tool-stream", "stream": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let body2 = r2.text().await.unwrap();
+    assert!(
+        body2.contains("event: response.function_call_arguments.delta"),
+        "{body2}"
+    );
+    assert!(
+        body2.contains("event: response.function_call_arguments.done"),
+        "{body2}"
+    );
+    assert!(body2.contains("event: response.completed"), "{body2}");
+    assert!(body2.contains("call_s1"), "{body2}");
+}
+
+#[tokio::test]
+async fn openai_responses_with_cache() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("cached-resp")))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let mut clients = HashMap::new();
+    clients.insert(
+        ProviderId::Openai,
+        client_for(ProviderId::Openai, upstream.uri()),
+    );
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "codex", "openai", "gpt-5.3-codex", vec![]).await;
+    let url = start_proxy_with_cache(
+        clients,
+        store,
+        None,
+        default_limits(),
+        CacheConfig {
+            enabled: true,
+            ttl: std::time::Duration::from_secs(60),
+        },
+    )
+    .await;
+
+    let req_body = json!({ "model": "codex", "input": "cache-me" });
+    let r1 = http()
+        .post(format!("{url}/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.headers().get("x-unillm-cache").unwrap(), "MISS");
+    let j1: Value = r1.json().await.unwrap();
+    assert_eq!(j1["object"], "response");
+    assert_eq!(j1["output"][0]["content"][0]["text"], "cached-resp");
+
+    let r2 = http()
+        .post(format!("{url}/v1/responses"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.headers().get("x-unillm-cache").unwrap(), "HIT");
+    let j2: Value = r2.json().await.unwrap();
+    assert_eq!(j2["object"], "response");
+    assert_eq!(j2["output"][0]["content"][0]["text"], "cached-resp");
+}
+
+#[tokio::test]
+async fn upsert_provider_with_nested_keys_is_idempotent_and_v1_models_lists_routes() {
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    let url = start_proxy(
+        HashMap::new(),
+        store.clone(),
+        Some("admin-tok".into()),
+        default_limits(),
+    )
+    .await;
+
+    let prov_body = json!({
+        "name": "idemp-prov",
+        "provider_type": "openai",
+        "base_url": "http://127.0.0.1:9999/v1",
+        "enabled": true,
+        "keys": [{ "name": "primary", "api_key": "sk-first", "weight": 1.0, "enabled": true }]
+    });
+    let r1 = http()
+        .post(format!("{url}/admin/providers"))
+        .header("authorization", "Bearer admin-tok")
+        .json(&prov_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    let mut prov_body2 = prov_body.clone();
+    prov_body2["keys"][0]["api_key"] = json!("sk-second");
+    prov_body2["keys"][0]["weight"] = json!(2.5);
+    let r2 = http()
+        .post(format!("{url}/admin/providers"))
+        .header("authorization", "Bearer admin-tok")
+        .json(&prov_body2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let j2: Value = r2.json().await.unwrap();
+    assert_eq!(j2["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(j2["keys"][0]["weight"], 2.5);
+
+    seed_route(
+        &store,
+        "codex-listed",
+        "idemp-prov",
+        "gpt-5.3-codex",
+        vec![],
+    )
+    .await;
+    let mr = http()
+        .get(format!("{url}/v1/models"))
+        .header("authorization", format!("Bearer {secret}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mr.status(), 200);
+    let mj: Value = mr.json().await.unwrap();
+    assert_eq!(mj["object"], "list");
+    let ids: Vec<&str> = mj["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&"codex-listed"),
+        "missing codex-listed in {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn keyless_plugin_provider_fails_over_on_401_without_looping() {
+    struct UnauthorizedKeylessPlugin;
+
+    #[tonic::async_trait]
+    impl unillm_plugin::Plugin for UnauthorizedKeylessPlugin {
+        fn name(&self) -> &str {
+            "bad-prov"
+        }
+
+        async fn prepare_provider_request(
+            &self,
+            _input: unillm_plugin::pb::ProviderRequestInput,
+        ) -> Result<unillm_plugin::pb::ProviderRequestPlan, unillm_plugin::PluginError> {
+            Ok(unillm_plugin::pb::ProviderRequestPlan {
+                mode: Some(unillm_plugin::pb::provider_request_plan::Mode::Direct(
+                    unillm_plugin::pb::DirectExecutePlan {},
+                )),
+            })
+        }
+
+        async fn invoke_provider(
+            &self,
+            _input: unillm_plugin::pb::ProviderRequestInput,
+        ) -> Result<unillm_plugin::pb::ProviderResponseOutput, unillm_plugin::PluginError> {
+            Ok(unillm_plugin::pb::ProviderResponseOutput {
+                status_code: 401,
+                format: unillm_plugin::pb::WireFormat::OpenaiChat as i32,
+                payload_json: Vec::new(),
+                response_headers: HashMap::new(),
+                error_message: Some("plugin auth expired".into()),
+                retry_after_ms: None,
+            })
+        }
+    }
+
+    let fallback_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(cc_ok_body("from-fallback")))
+        .expect(1)
+        .mount(&fallback_srv)
+        .await;
+
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(
+        &store,
+        "failover-plugin",
+        "bad-keyless",
+        "m1",
+        vec![unillm_storage::model::FallbackTarget {
+            provider: "openai".into(),
+            native_model: "gpt-4o".into(),
+        }],
+    )
+    .await;
+
+    let pm = Arc::new(unillm_plugin::PluginManager::new());
+    pm.register_native(
+        unillm_plugin::PluginConfig {
+            id: "bad-prov".into(),
+            name: "bad-prov".into(),
+            endpoint: "native://bad".into(),
+            enabled: true,
+            priority: 1,
+            timeout_ms: 2000,
+            failure_mode: unillm_plugin::FailureMode::FailClosed,
+            scope: unillm_plugin::PluginScope::Scoped,
+            hooks: vec![unillm_plugin::PluginHook::Provider],
+            model_filter: vec![],
+            config: json!({}),
+        },
+        Arc::new(UnauthorizedKeylessPlugin),
+    )
+    .await;
+
+    let registry = Arc::new(unillm_proxy::provider_pool::ProviderRegistry::with_plugins(
+        unillm_proxy::provider_pool::CooldownConfig::default(),
+        pm.clone(),
+    ));
+    registry
+        .upsert_provider(unillm_proxy::provider_pool::ProviderSpec {
+            name: "bad-keyless".into(),
+            provider_type: unillm_proxy::provider_pool::ProviderBackendKind::Plugin(Some(
+                "bad-prov".into(),
+            )),
+            base_url: String::new(),
+            default_headers: HashMap::new(),
+            timeout_secs: Some(5),
+            max_retries: 0,
+            plugins: vec!["bad-prov".into()],
+            enabled: true,
+            requires_api_key: false,
+            source: "db".into(),
+        })
+        .await
+        .unwrap();
+    registry
+        .upsert_key(unillm_proxy::provider_pool::ProviderKeySpec {
+            id: "fb-k1".into(),
+            name: "fb".into(),
+            provider_name: "openai".into(),
+            provider: ProviderId::Openai,
+            api_key: "sk-fb".into(),
+            base_url: Some(fallback_srv.uri()),
+            models: vec![],
+            weight: 1.0,
+            extra_headers: HashMap::new(),
+            enabled: true,
+            source: "test".into(),
+        })
+        .await
+        .unwrap();
+
+    let state = AppState::with_providers_and_plugins(
+        registry,
+        pm,
+        Stores {
+            keys: store.clone(),
+            routes: store.clone(),
+            models: store.clone(),
+            logs: store.clone(),
+            providers_store: store.clone(),
+            provider_keys: store.clone(),
+            plugins: store.clone(),
+            rate_limiter: Arc::new(InMemoryRateLimiter::new()),
+            cache: Arc::new(InMemoryCache::new()),
+        },
+        PEPPER.into(),
+        None,
+        default_limits(),
+        CacheConfig::disabled(),
+        Arc::new(Metrics::new()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_app(state)).await;
+    });
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        http()
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header("authorization", format!("Bearer {secret}"))
+            .json(&json!({
+                "model": "failover-plugin",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send(),
+    )
+    .await
+    .expect("request timed out (possible infinite retry loop)")
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "from-fallback");
+}
+
+#[tokio::test]
+async fn admin_presets_lists_provider_and_client_configs() {
+    let store = mem_store().await;
+    seed_route(&store, "deepseek-chat", "deepseek", "deepseek-chat", vec![]).await;
+    let url = start_proxy(
+        HashMap::new(),
+        store,
+        Some("admin-tok".into()),
+        default_limits(),
+    )
+    .await;
+
+    // Requires admin auth and rejects query-param keys.
+    let unauth = http()
+        .get(format!("{url}/admin/presets"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    let qk = http()
+        .get(format!("{url}/admin/presets?key=admin-tok"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(qk.status(), 400);
+
+    // Invalid wire_api is rejected with 400 instead of silently omitting commandcode.
+    let bad_wire = http()
+        .get(format!("{url}/admin/presets?wire_api=bogus"))
+        .header("authorization", "Bearer admin-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_wire.status(), 400);
+
+    let resp = http()
+        .get(format!(
+            "{url}/admin/presets?base_url=http://proxy.local:8080&wire_api=openai-responses"
+        ))
+        .header("authorization", "Bearer admin-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+
+    let active: Vec<&str> = body["active_models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(active.contains(&"deepseek-chat"), "active={active:?}");
+
+    let providers = body["provider_presets"].as_array().unwrap();
+    assert_eq!(providers.len(), 6);
+    assert!(providers.iter().any(|p| p["id"] == "deepseek"));
+    let ant = providers.iter().find(|p| p["id"] == "anthropic").unwrap();
+    assert_eq!(ant["base_url"], "https://api.anthropic.com/v1");
+
+    let clients = body["client_presets"].as_array().unwrap();
+    assert_eq!(clients.len(), 6);
+    let ids: Vec<&str> = clients.iter().filter_map(|c| c["id"].as_str()).collect();
+    for expected in [
+        "opencode",
+        "codex",
+        "commandcode",
+        "deepseek",
+        "claude-code",
+        "openai-sdk",
+    ] {
+        assert!(ids.contains(&expected), "missing client preset {expected}");
+    }
+    let cc = clients.iter().find(|c| c["id"] == "commandcode").unwrap();
+    assert!(
+        cc["content"]
+            .as_str()
+            .unwrap()
+            .contains("http://proxy.local:8080/v1")
+    );
+    assert!(
+        cc["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"openai-responses\"")
+    );
+    assert!(
+        cc["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("--api openai-responses")
+    );
 }

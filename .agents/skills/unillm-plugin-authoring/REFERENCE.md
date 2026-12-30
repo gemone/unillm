@@ -11,6 +11,19 @@ service PluginService {
   rpc OnResponse(ResponseHookInput) returns (ResponseHookDecision);
   rpc OnStreamEvent(stream StreamHookInput) returns (stream StreamHookDecision);
   rpc OnError(ErrorHookInput) returns (ErrorHookDecision);
+
+  // Provider adapter RPCs (custom auth, custom path, 1-of-3 format conversion or direct invoke).
+  rpc ListProviders(ListProvidersRequest) returns (ListProvidersResponse);
+  rpc PrepareProviderRequest(ProviderRequestInput) returns (ProviderRequestPlan);
+  rpc TransformProviderResponse(ProviderResponseInput) returns (ProviderResponseOutput);
+  rpc TransformProviderStream(stream ProviderStreamChunkInput) returns (stream ProviderStreamChunkOutput);
+  rpc InvokeProvider(ProviderRequestInput) returns (ProviderResponseOutput);
+  rpc InvokeProviderStream(ProviderRequestInput) returns (stream ProviderStreamChunkOutput);
+
+  // Custom native inbound route RPCs.
+  rpc ListCustomRoutes(ListCustomRoutesRequest) returns (ListCustomRoutesResponse);
+  rpc HandleCustomRoute(CustomRouteRequest) returns (CustomRouteDecision);
+  rpc TransformCustomRouteResponse(CustomRouteResponseInput) returns (CustomRouteHttpResponse);
 }
 ```
 
@@ -75,9 +88,44 @@ Passed into every hook and propagated across plugins in priority order:
 **Input (`ErrorHookInput`)**: `context`, `status_code`, `error_kind`, `message`.
 **Decision (`ErrorHookDecision`)**: `{ metadata_mutations }`.
 
+### 5. `provider` Hook — Provider Adapters (1-of-3 Format Conversion)
+
+Subscribe with `"hooks": ["provider"]`. `unillm` calls `ListProviders` at startup and after plugin CRUD (`POST`/`PATCH`/`DELETE /admin/plugins`), registering each provider with `source: "plugin"` and `provider_type: "plugin:<id>"` (DB/env providers with the same name take precedence).
+
+`enum WireFormat`: `OPENAI_CHAT`, `ANTHROPIC`, `CANONICAL`. A plugin only needs to speak **any one** of these; `unillm` translates across all 3 client endpoints (`/v1/chat/completions`, `/v1/messages`, `/unillm/v1/responses`).
+
+- **`ListProviders` → `ProviderPluginSpec`**: `name`, `default_base_url`, `default_headers`, `max_retries`, `timeout_secs`, `description`, `requires_api_key` (`false` allows keyless routing with 0 pool keys).
+- **`PrepareProviderRequest(ProviderRequestInput)` → `ProviderRequestPlan`**:
+  - Input includes `base_url`, selected pool `api_key` (empty if keyless), merged `provider_headers`, `stream`, and pre-rendered `canonical_request_json`, `openai_chat_request_json`, and `anthropic_request_json`.
+  - Mode `http` (`HttpDispatchPlan`): `method`, `url` (absolute or relative to `base_url`), exact `headers` (custom auth supported), optional `body` (empty = use rendered payload for `request_format`), `request_format`, `response_format`, `transform_response`.
+  - Mode `direct` (`DirectExecutePlan`): skip proxy HTTP dispatch and call `InvokeProvider` / `InvokeProviderStream`.
+- **`TransformProviderResponse` / `TransformProviderStream`**: invoked when `transform_response = true` on `http` plans; converts proprietary upstream JSON / SSE / NDJSON into **any one** `WireFormat`.
+- **`InvokeProvider` / `InvokeProviderStream`**: invoked on `direct` plans; returns `ProviderResponseOutput` / `ProviderStreamChunkOutput` in **any one** `WireFormat`.
+
+You can also create a DB/API provider manually via `POST /admin/providers` or the Web UI using:
+- `"provider_type": "plugin"` (generic — resolves the first enabled attached plugin in `plugins` that subscribes to the `provider` hook), or
+- `"provider_type": "plugin:<plugin-name>"` (explicitly pinned to one plugin),
+with optional blank `base_url`.
+
+### 6. `custom_route` Hook — Custom Native Inbound Routes
+
+Subscribe with `"hooks": ["custom_route"]`. Unmatched paths fall through to `PluginManager::match_custom_route`.
+
+- **`ListCustomRoutes` → `CustomRouteSpec`**: `method` (`"POST"`, `"GET"`, `"*"`), `path_prefix` (exact path or trailing `"*"`), `require_auth`, `description`.
+- **`HandleCustomRoute(CustomRouteRequest)` → `CustomRouteDecision`**:
+  - `direct` (`CustomRouteHttpResponse`): returns `{ status_code, headers, body }` directly.
+  - `convert` (`CustomRouteConvertAction`): **requires `require_auth = true`** (returns `403` otherwise). Converts `request_json` from `request_format` (any of the 3 formats) into `unillm`'s full authenticated pipeline (rate limit, `OnRequest`, cache, routing, multi-key pools, `OnResponse`, logging, metrics). If `transform_response = true`, calls `TransformCustomRouteResponse` with the encoded response.
+- **`TransformCustomRouteResponse(CustomRouteResponseInput)` → `CustomRouteHttpResponse`**: reshapes the pipeline response back to any native HTTP response format.
+
 ## Execution Semantics
 
-- **Ordering**: ascending `(priority, name)` (lower `priority` runs first).
+- **Scopes**:
+  - `global` (default): runs automatically on every request matching `model_filter`.
+  - `scoped`: runs only when explicitly referenced in `route.plugins` or `provider.plugins` (or used as a provider backend).
+- **Multi-plugin ordering & deduplication**:
+  - Execution order is: `global` (ascending `(priority, name)`) → `route.plugins` (in array order) → `provider.plugins` (in array order).
+  - Overlapping plugin IDs are deduplicated so each plugin executes **at most once** per hook per request/target.
+  - Provider-attached `OnRequest` mutations are isolated per fallback target.
 - **Model filter (`model_filter`)**: empty or `["*"]` matches all models; supports trailing wildcard prefix matching (e.g. `"gpt-4*"`, `"qwen*"`) and exact matches.
 - **Failure modes**:
   - `fail_open` (default): logs warning and treats RPC error/timeout as `Pass`.
@@ -109,6 +157,7 @@ Passed into every hook and propagated across plugins in priority order:
    - `POST /admin/plugins` — register/upsert plugin with immediate hot-reload
    - `GET /admin/plugins` — list DB plugins
    - `GET /admin/plugins/runtime` — inspect active ordered chain (DB + env/file + native)
-   - `PATCH /admin/plugins/{id}` — partial update + hot-reload
-   - `DELETE /admin/plugins/{id}` — remove from DB and runtime chain
+   - `GET /admin/plugins/capabilities` — inspect discovered plugin providers and custom native inbound routes
+   - `PATCH /admin/plugins/{id}` — partial update + hot-reload (re-syncs providers & routes)
+   - `DELETE /admin/plugins/{id}` — remove from DB and runtime chain (re-syncs providers & routes)
 4. **Web UI**: open `/ui` → **Proto Plugins** to inspect execution pipeline order and manage plugins.

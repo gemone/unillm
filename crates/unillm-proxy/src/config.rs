@@ -10,7 +10,8 @@ use unillm_core::ProviderId;
 use unillm_plugin::PluginConfig;
 
 use crate::provider_pool::{
-    CooldownConfig, ProviderKeySpec, ProviderSpec, provider_snake, validate_weight,
+    CooldownConfig, ProviderBackendKind, ProviderKeySpec, ProviderSpec, provider_snake,
+    validate_weight,
 };
 
 #[derive(Debug, Clone)]
@@ -140,6 +141,8 @@ struct JsonProviderBlock {
     timeout_secs: Option<u64>,
     #[serde(default = "default_max_retries")]
     max_retries: u32,
+    #[serde(default)]
+    plugins: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
@@ -220,12 +223,14 @@ pub fn from_env() -> Config {
         if single_key.is_some() || multi_raw.is_some() {
             providers.push(ProviderSpec {
                 name: pname.to_string(),
-                provider_type: provider,
+                provider_type: ProviderBackendKind::Builtin(provider),
                 base_url: default_base.clone(),
                 default_headers: HashMap::new(),
                 timeout_secs: None,
                 max_retries: 2,
+                plugins: Vec::new(),
                 enabled: true,
+                requires_api_key: true,
                 source: "env".into(),
             });
         }
@@ -278,7 +283,7 @@ pub fn from_env() -> Config {
                         for (prov_name, block) in map {
                             let lower_name = prov_name.to_ascii_lowercase();
                             let ptype_str = block.provider_type.as_deref().unwrap_or(&lower_name);
-                            let Some(ptype) = parse_provider_str(ptype_str) else {
+                            let Some(kind) = ProviderBackendKind::parse(ptype_str) else {
                                 tracing::warn!(
                                     provider = %prov_name,
                                     provider_type = %ptype_str,
@@ -289,20 +294,29 @@ pub fn from_env() -> Config {
                             let base_url = block
                                 .base_url
                                 .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| unillm_core::default_base_url(ptype).into());
+                                .unwrap_or_else(|| match &kind {
+                                    ProviderBackendKind::Builtin(pid) => {
+                                        unillm_core::default_base_url(*pid).into()
+                                    }
+                                    ProviderBackendKind::Plugin(_) => String::new(),
+                                });
+                            let requires_api_key = matches!(kind, ProviderBackendKind::Builtin(_));
+                            let proto_hint = kind.protocol_hint();
                             providers.push(ProviderSpec {
                                 name: lower_name.clone(),
-                                provider_type: ptype,
+                                provider_type: kind,
                                 base_url,
                                 default_headers: block.default_headers,
                                 timeout_secs: block.timeout_secs,
                                 max_retries: block.max_retries,
+                                plugins: block.plugins,
                                 enabled: block.enabled,
+                                requires_api_key,
                                 source: "file".into(),
                             });
                             for (idx, entry) in block.keys.into_iter().enumerate() {
                                 if let Some(spec) =
-                                    json_entry_to_spec(&lower_name, ptype, idx, entry, "file")
+                                    json_entry_to_spec(&lower_name, proto_hint, idx, entry, "file")
                                 {
                                     provider_keys.push(spec);
                                 }

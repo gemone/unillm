@@ -30,6 +30,7 @@
         <label class="field">
           <span>Admin Bearer Token</span>
           <input id="auth-token-input" type="password" placeholder="UNILLM_ADMIN_TOKEN" autocomplete="off" required />
+          <span class="field-hint">Generate one with <code>unillm-proxy init</code> or <code>scripts/init.sh</code>. Admin Token only unlocks <code>/ui</code> and <code>/admin/*</code> (never used for <code>/v1/*</code> data-plane calls).</span>
         </label>
         <p id="auth-error" class="form-error hidden"></p>
         <button type="submit" class="btn btn-primary btn-full">Connect to Proxy</button>
@@ -107,6 +108,7 @@
           </div>
         </div>
         <div class="topbar-right">
+          <button id="guide-btn" class="btn btn-ghost btn-sm" type="button" title="Open Server Setup Guide">? Guide</button>
           <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button" title="Refresh active view">↻ Refresh</button>
           <button id="theme-btn" class="btn btn-ghost btn-sm" type="button" title="Toggle theme">◐ Theme</button>
           <button id="token-btn" class="btn btn-secondary btn-sm" type="button">Admin Token</button>
@@ -116,6 +118,19 @@
       <main class="workspace">
         <!-- OVERVIEW -->
         <section id="view-overview" class="view active">
+          <article id="setup-guide-card" class="card glass guide-card hidden">
+            <div class="card-header">
+              <div class="btn-row">
+                <h3>Server Setup Guide</h3>
+                <span id="guide-progress" class="badge badge-primary">0 / 5 complete</span>
+              </div>
+              <button id="guide-dismiss-btn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
+            </div>
+            <div id="guide-auth-wrap" class="guide-auth-grid"></div>
+            <div id="guide-steps" class="guide-steps"></div>
+            <div id="guide-curl-wrap" class="guide-snippet"></div>
+          </article>
+
           <div class="kpi-grid">
             <article class="kpi-card glass">
               <div class="kpi-label">Total Requests</div>
@@ -138,6 +153,14 @@
               <div id="kpi-pool-meta" class="kpi-meta muted">Provider keys · plugins</div>
             </article>
           </div>
+
+          <article id="quick-connect-card" class="card glass">
+            <div class="card-header">
+              <h3>Quick Connect Coding Agents</h3>
+              <span class="muted text-sm">OpenCode · Codex CLI · Command Code · DeepSeek · Claude Code · OpenAI SDK</span>
+            </div>
+            <div id="qc-root" class="stack-md"><div class="muted text-sm">Loading presets…</div></div>
+          </article>
 
           <div class="split-grid">
             <article class="card glass">
@@ -212,6 +235,7 @@
                   <span>Inbound Endpoint</span>
                   <select id="pg-inbound">
                     <option value="/v1/chat/completions">OpenAI Chat (/v1/chat/completions)</option>
+                    <option value="/v1/responses">OpenAI Responses / Codex (/v1/responses)</option>
                     <option value="/v1/messages">Anthropic (/v1/messages)</option>
                     <option value="/unillm/v1/responses">Canonical (/unillm/v1/responses)</option>
                   </select>
@@ -221,6 +245,7 @@
                   <select id="pg-outbound">
                     <option value="">Match inbound</option>
                     <option value="openai_chat">openai_chat</option>
+                    <option value="openai_responses">openai_responses</option>
                     <option value="anthropic">anthropic</option>
                   </select>
                 </label>
@@ -319,6 +344,7 @@
                   <tr>
                     <th>Priority</th>
                     <th>Name &amp; Endpoint</th>
+                    <th>Scope</th>
                     <th>Hooks</th>
                     <th>Failure Mode</th>
                     <th>Models</th>
@@ -329,6 +355,23 @@
                 </thead>
                 <tbody id="plugins-body"></tbody>
               </table>
+            </div>
+          </article>
+
+          <article id="plugin-capabilities-card" class="card glass">
+            <div class="card-header">
+              <h3>Plugin Providers &amp; Custom Native Routes</h3>
+              <span class="muted text-sm">Auto-discovered from enabled plugins</span>
+            </div>
+            <div class="stack-md">
+              <div>
+                <h4 class="text-sm muted" style="margin-bottom:8px">Plugin-Provided Upstream Providers</h4>
+                <div id="plugin-cap-providers" class="muted text-sm">None discovered.</div>
+              </div>
+              <div>
+                <h4 class="text-sm muted" style="margin-bottom:8px">Custom Native Inbound Routes</h4>
+                <div id="plugin-cap-routes" class="muted text-sm">None discovered.</div>
+              </div>
             </div>
           </article>
         </section>
@@ -354,6 +397,7 @@
                     <th>Alias</th>
                     <th>Scope</th>
                     <th>Routing Chain (Primary → Fallbacks)</th>
+                    <th>Plugins</th>
                     <th>Priority</th>
                     <th>Enabled</th>
                     <th>Actions</th>

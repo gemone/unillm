@@ -15,6 +15,10 @@ pub fn openapi_spec() -> Value {
         "description": "Unauthorized — missing or invalid admin token.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
     });
+    let data_unauthorized = json!({
+        "description": "Unauthorized — missing or invalid virtual key.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+    });
     let op = |summary: &str, desc: &str, tag: &str, body: Option<Value>| -> Value {
         let mut v = json!({
             "tags": [tag],
@@ -84,7 +88,8 @@ pub fn openapi_spec() -> Value {
                 "delete": op("Delete route", "Remove a route by alias (and optional tenant).", "routes", None)
             },
             "/admin/providers": {
-                "post": op("Upsert provider", "Create or update a first-class Provider (with optional initial nested keys).", "provider_keys", None),
+                "post": op("Upsert provider", "Create or update a first-class Provider (with optional initial nested keys).", "provider_keys",
+                    Some(json!({ "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpsertProviderRequest" } } } }))),
                 "get": op("List providers", "List all Providers with their nested masked keys and circuit-breaker health.", "provider_keys", None)
             },
             "/admin/providers/{name}": {
@@ -115,6 +120,12 @@ pub fn openapi_spec() -> Value {
             "/admin/plugins/runtime": {
                 "get": op("List runtime plugins", "List all live plugins loaded in memory (DB + env/file) in execution order.", "plugins", None)
             },
+            "/admin/plugins/capabilities": {
+                "get": op("List plugin capabilities", "List plugin-provided upstream providers and custom native inbound routes.", "plugins", None)
+            },
+            "/admin/presets": {
+                "get": op("Quick-connect presets", "Upstream provider presets plus rendered client configs (OpenCode, Codex CLI, Command Code, DeepSeek, Claude Code, OpenAI SDK). Query: base_url, model, wire_api.", "provider_keys", None)
+            },
             "/admin/plugins/{id}": {
                 "patch": op("Update plugin", "Partial update of a plugin with hot-reload.", "plugins", None),
                 "delete": op("Delete plugin", "Delete a plugin from DB and runtime manager.", "plugins", None)
@@ -136,6 +147,30 @@ pub fn openapi_spec() -> Value {
             "/admin/metrics/summary": {
                 "get": op("Metrics summary", "Structured per-model token rates, generation TPS, TTFT, and call volume snapshot.", "system", None)
             },
+            "/v1/models": {
+                "get": {
+                    "tags": ["system"],
+                    "summary": "List available models (OpenAI compatible)",
+                    "description": "Returns enabled route aliases and catalog models visible to the authenticated virtual key.",
+                    "security": [{ "dataBearer": [] }],
+                    "responses": {
+                        "200": { "description": "OpenAI models list object." },
+                        "401": data_unauthorized.clone()
+                    }
+                }
+            },
+            "/v1/responses": {
+                "post": {
+                    "tags": ["system"],
+                    "summary": "OpenAI Responses API (Codex compatible)",
+                    "description": "Accepts OpenAI Responses API payloads (non-stream and SSE streaming, reasoning, tools/function_call loop) and translates across any configured backend dialect.",
+                    "security": [{ "dataBearer": [] }],
+                    "responses": {
+                        "200": { "description": "OpenAI response object or SSE event stream." },
+                        "401": data_unauthorized.clone()
+                    }
+                }
+            },
             "/health": { "get": op("Liveness", "Always 200 if the process is up.", "system", None) },
             "/ready":  { "get": op("Readiness", "200 if at least one upstream provider is configured.", "system", None) },
             "/metrics": { "get": op("Prometheus metrics", "Prometheus text exposition (§17).", "system", None) },
@@ -143,7 +178,8 @@ pub fn openapi_spec() -> Value {
         },
         "components": {
             "securitySchemes": {
-                "adminBearer": { "type": "http", "scheme": "bearer", "description": "Admin token (UNILLM_ADMIN_TOKEN), distinct from data-plane virtual keys." }
+                "adminBearer": { "type": "http", "scheme": "bearer", "description": "Admin token (UNILLM_ADMIN_TOKEN), distinct from data-plane virtual keys." },
+                "dataBearer": { "type": "http", "scheme": "bearer", "description": "Data-plane virtual key (scope: data)." }
             },
             "schemas": {
                 "Error": {
@@ -219,6 +255,7 @@ pub fn openapi_spec() -> Value {
                         "provider": { "type": "string" },
                         "native_model": { "type": "string" },
                         "fallback": { "type": "array", "items": { "$ref": "#/components/schemas/FallbackTarget" } },
+                        "plugins": { "type": "array", "items": { "type": "string" }, "default": [] },
                         "priority": { "type": "integer", "format": "int32", "default": 0 },
                         "enabled": { "type": "boolean", "default": true }
                     }
@@ -242,6 +279,21 @@ pub fn openapi_spec() -> Value {
                     "type": "object",
                     "properties": { "invalidated": { "type": "integer", "format": "int64" } },
                     "required": ["invalidated"]
+                },
+                "UpsertProviderRequest": {
+                    "type": "object",
+                    "required": ["name", "provider_type"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "provider_type": { "type": "string" },
+                        "base_url": { "type": "string" },
+                        "default_headers": { "type": "object" },
+                        "timeout_secs": { "type": "integer", "format": "int32" },
+                        "max_retries": { "type": "integer", "format": "int32", "default": 2 },
+                        "plugins": { "type": "array", "items": { "type": "string" }, "default": [] },
+                        "enabled": { "type": "boolean", "default": true },
+                        "keys": { "type": "array", "items": { "type": "object" }, "default": [] }
+                    }
                 },
                 "CreateProviderKeyRequest": {
                     "type": "object",
@@ -267,6 +319,7 @@ pub fn openapi_spec() -> Value {
                         "priority": { "type": "integer", "format": "int32", "default": 0 },
                         "timeout_ms": { "type": "integer", "format": "int64", "default": 5000 },
                         "failure_mode": { "type": "string", "enum": ["fail_open", "fail_closed"], "default": "fail_open" },
+                        "scope": { "type": "string", "enum": ["global", "scoped"], "default": "global" },
                         "hooks": { "type": "array", "items": { "type": "string" } },
                         "model_filter": { "type": "array", "items": { "type": "string" } },
                         "config": { "type": "object" }
