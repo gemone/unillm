@@ -510,6 +510,7 @@ impl LogStore for PostgresStore {
     ) -> Result<Uuid, StoreError> {
         let id = Uuid::new_v4();
         let now = OffsetDateTime::now_utc();
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO request_logs
                (id, request_id, virtual_key_id, tenant_id, provider, model,
@@ -528,7 +529,7 @@ impl LogStore for PostgresStore {
         .bind(log.cached)
         .bind(log.latency_ms)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         if let Some(u) = usage {
@@ -543,9 +544,10 @@ impl LogStore for PostgresStore {
             .bind(u.cache_read)
             .bind(u.cache_creation)
             .bind(u.cost_usd)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         }
+        tx.commit().await?;
         Ok(id)
     }
 

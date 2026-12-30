@@ -821,7 +821,7 @@ mod tests {
             crate::config::RequestLimits {
                 max_input_items: 1000,
                 max_tools: 128,
-                max_output_tokens: 16_384,
+                max_output_tokens: 65_536,
             },
             CacheConfig::disabled(),
             Arc::new(Metrics::new()),

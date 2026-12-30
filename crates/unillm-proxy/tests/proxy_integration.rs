@@ -33,7 +33,7 @@ fn default_limits() -> RequestLimits {
     RequestLimits {
         max_input_items: 1000,
         max_tools: 128,
-        max_output_tokens: 16_384,
+        max_output_tokens: 65_536,
     }
 }
 
@@ -5527,5 +5527,178 @@ async fn admin_presets_lists_provider_and_client_configs() {
             .as_str()
             .unwrap()
             .contains("--api openai-responses")
+    );
+}
+
+#[tokio::test]
+async fn x_api_key_data_plane_and_models_alias_while_admin_rejects_it() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok-via-x-api-key"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 3}
+        })))
+        .mount(&upstream)
+        .await;
+
+    let mut clients = HashMap::new();
+    clients.insert(
+        ProviderId::Anthropic,
+        client_for(ProviderId::Anthropic, upstream.uri()),
+    );
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(
+        &store,
+        "claude-alias",
+        "anthropic",
+        "claude-sonnet-4-6",
+        vec![],
+    )
+    .await;
+    let url = start_proxy(clients, store, Some("admin-tok".into()), default_limits()).await;
+
+    // POST /v1/messages accepts x-api-key on the data plane.
+    let msg = http()
+        .post(format!("{url}/v1/messages"))
+        .header("x-api-key", &secret)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "claude-alias",
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(msg.status(), 200);
+    let mj: Value = msg.json().await.unwrap();
+    assert_eq!(mj["content"][0]["text"], "ok-via-x-api-key");
+
+    // GET /models and GET /v1/models both accept x-api-key and return enabled aliases.
+    for ep in ["/models", "/v1/models"] {
+        let r = http()
+            .get(format!("{url}{ep}"))
+            .header("x-api-key", &secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "endpoint {ep}");
+        let j: Value = r.json().await.unwrap();
+        let ids: Vec<&str> = j["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"claude-alias"), "{ep} missing alias: {ids:?}");
+    }
+
+    // Admin endpoints MUST still reject x-api-key even when it equals the admin token.
+    let admin = http()
+        .get(format!("{url}/admin/providers"))
+        .header("x-api-key", "admin-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), 401);
+}
+
+#[tokio::test]
+async fn stream_cc_and_anthropic_tool_calls_preserve_id_and_name() {
+    let tool_sse = concat!(
+        "data: {\"id\":\"chatcmpl-t1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_abc123\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"echo hi\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-t1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8,\"total_tokens\":18}}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    let upstream = MockServer::start().await;
+    mount_sse(&upstream, "/chat/completions", tool_sse).await;
+    let mut clients = HashMap::new();
+    clients.insert(
+        ProviderId::Openai,
+        client_for(ProviderId::Openai, upstream.uri()),
+    );
+    let store = mem_store().await;
+    let secret = seed_key(&store, &["data"]).await;
+    seed_route(&store, "gpt-4o", "openai", "gpt-4o", vec![]).await;
+    let url = start_proxy(clients, store, None, default_limits()).await;
+
+    // 1) CC -> CC streaming tool call must emit id, type=function, and function.name.
+    let cc_resp = http()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {secret}"))
+        .json(&json!({
+            "model": "gpt-4o",
+            "stream": true,
+            "messages": [{"role": "user", "content": "run echo"}],
+            "tools": [{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cc_resp.status(), 200);
+    let cc_body = cc_resp.text().await.unwrap();
+    let mut saw_id_and_name = false;
+    let mut saw_args = false;
+    for line in cc_body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let v: Value = serde_json::from_str(data).unwrap();
+        if let Some(tcs) = v["choices"][0]["delta"]["tool_calls"].as_array() {
+            let tc = &tcs[0];
+            if tc.get("id").and_then(|x| x.as_str()) == Some("call_abc123")
+                && tc.get("type").and_then(|x| x.as_str()) == Some("function")
+                && tc["function"].get("name").and_then(|x| x.as_str()) == Some("bash")
+            {
+                saw_id_and_name = true;
+            }
+            if tc["function"]
+                .get("arguments")
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| s.contains("echo hi"))
+            {
+                saw_args = true;
+            }
+        }
+    }
+    assert!(
+        saw_id_and_name,
+        "CC stream missing tool id/type/name: {cc_body}"
+    );
+    assert!(saw_args, "CC stream missing tool args: {cc_body}");
+
+    // 2) Anthropic <- CC streaming tool call must emit content_block_start(tool_use) with id+name.
+    let ant_resp = http()
+        .post(format!("{url}/v1/messages"))
+        .header("x-api-key", &secret)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "gpt-4o",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "run echo"}],
+            "tools": [{"name":"bash","input_schema":{"type":"object"}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ant_resp.status(), 200);
+    let ant_body = ant_resp.text().await.unwrap();
+    assert!(
+        ant_body.contains("\"type\":\"tool_use\"")
+            && ant_body.contains("\"id\":\"call_abc123\"")
+            && ant_body.contains("\"name\":\"bash\""),
+        "Anthropic stream missing tool_use start: {ant_body}"
     );
 }

@@ -40,6 +40,7 @@ struct ToolAcc {
     id: String,
     name: String,
     arguments: String,
+    opened: bool,
 }
 
 fn s(v: &Value, key: &str) -> String {
@@ -167,20 +168,46 @@ impl StreamDecoder for CcDecoder {
                         if idx >= self.tools.len() {
                             self.tools.resize(idx + 1, ToolAcc::default());
                         }
-                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                        if let Some(id) = tc
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
                             self.tools[idx].id = id.to_string();
                         }
                         if let Some(name) = tc
                             .get("function")
                             .and_then(|f| f.get("name"))
                             .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
                         {
                             self.tools[idx].name = name.to_string();
                         }
-                        if let Some(args) = tc
+                        let args = tc
                             .get("function")
                             .and_then(|f| f.get("arguments"))
-                            .and_then(|v| v.as_str())
+                            .and_then(|v| v.as_str());
+                        if !self.tools[idx].opened
+                            && (!self.tools[idx].id.is_empty()
+                                || !self.tools[idx].name.is_empty()
+                                || args.is_some())
+                        {
+                            if self.tools[idx].id.is_empty() {
+                                self.tools[idx].id = format!("call_{idx}");
+                            }
+                            self.tools[idx].opened = true;
+                            out.push(StreamEvent::OutputItemAdded {
+                                index: self.next_index,
+                                item: Item::FunctionCall {
+                                    id: self.tools[idx].id.clone(),
+                                    name: self.tools[idx].name.clone(),
+                                    arguments: String::new(),
+                                },
+                            });
+                            self.next_index += 1;
+                        }
+                        if let Some(args) = args
+                            && !args.is_empty()
                         {
                             self.tools[idx].arguments.push_str(args);
                             out.push(StreamEvent::ToolCallDelta {
@@ -359,6 +386,7 @@ impl StreamDecoder for AnthropicDecoder {
                             id: id.clone(),
                             name: name.clone(),
                             arguments: String::new(),
+                            opened: true,
                         });
                         let ti = self.tools.len() - 1;
                         self.cur = Some(CurBlock::Tool(ti));
@@ -553,7 +581,20 @@ mod tests {
             "data: [DONE]\n\n"
         );
         let ev = decode_cc(ProviderId::Openai, parse_sse(sse));
-        assert!(kinds(&ev).contains(&"tool"));
+        assert_eq!(
+            kinds(&ev),
+            vec!["created", "added", "tool", "tool", "completed"]
+        );
+        match &ev[1] {
+            StreamEvent::OutputItemAdded {
+                item: Item::FunctionCall { id, name, .. },
+                ..
+            } => {
+                assert_eq!(id, "call_1");
+                assert_eq!(name, "get_weather");
+            }
+            other => panic!("expected OutputItemAdded(FunctionCall), got {other:?}"),
+        }
         let completed = match ev.last() {
             Some(StreamEvent::Completed { response }) => response,
             other => panic!("expected Completed, got {other:?}"),
@@ -570,6 +611,43 @@ mod tests {
                 assert_eq!(arguments, "{\"q\":\"sf\"}");
             }
             other => panic!("expected FunctionCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cc_single_chunk_and_empty_initial_tool_call_emit_item_added() {
+        let sse_single = concat!(
+            "data: {\"id\":\"c2\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_single\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let ev = decode_cc(ProviderId::Openai, parse_sse(sse_single));
+        assert_eq!(kinds(&ev), vec!["created", "added", "tool", "completed"]);
+        match &ev[1] {
+            StreamEvent::OutputItemAdded {
+                item: Item::FunctionCall { id, name, .. },
+                ..
+            } => {
+                assert_eq!(id, "call_single");
+                assert_eq!(name, "bash");
+            }
+            other => panic!("expected OutputItemAdded(FunctionCall), got {other:?}"),
+        }
+
+        let sse_empty = concat!(
+            "data: {\"id\":\"c3\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_empty\",\"type\":\"function\",\"function\":{\"name\":\"pwd\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let ev_empty = decode_cc(ProviderId::Openai, parse_sse(sse_empty));
+        assert_eq!(kinds(&ev_empty), vec!["created", "added", "completed"]);
+        match &ev_empty[1] {
+            StreamEvent::OutputItemAdded {
+                item: Item::FunctionCall { id, name, .. },
+                ..
+            } => {
+                assert_eq!(id, "call_empty");
+                assert_eq!(name, "pwd");
+            }
+            other => panic!("expected OutputItemAdded(FunctionCall), got {other:?}"),
         }
     }
 

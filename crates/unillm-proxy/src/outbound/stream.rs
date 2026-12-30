@@ -143,16 +143,22 @@ impl StreamEncoder for CcStreamEncoder {
             }
             StreamEvent::ToolCallDelta {
                 id,
+                name,
                 arguments_delta,
-                ..
             } => {
+                let is_new = !self.tools.contains_key(id);
                 let idx = self.tool_index(id);
-                out.push(data_frame(&self.chunk(
+                let tc = if is_new {
                     json!({
-                        "tool_calls": [{ "index": idx, "function": { "arguments": arguments_delta } }]
-                    }),
-                    None,
-                )));
+                        "index": idx,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": arguments_delta }
+                    })
+                } else {
+                    json!({ "index": idx, "function": { "arguments": arguments_delta } })
+                };
+                out.push(data_frame(&self.chunk(json!({ "tool_calls": [tc] }), None)));
             }
             StreamEvent::OutputItemDone { .. } => {} // CC has no per-item done signal.
             StreamEvent::Completed { response } => {
@@ -1133,5 +1139,36 @@ mod tests {
         assert_eq!(ef.len(), 1);
         assert!(ef[0].contains("event: error"));
         assert!(ef[0].contains("boom"));
+    }
+
+    #[test]
+    fn cc_encoder_includes_tool_id_and_name_even_without_prior_item_added() {
+        let mut enc = CcStreamEncoder::new();
+        let _ = enc.encode_event(&StreamEvent::Created { response: header() });
+        let f1 = enc.encode_event(&StreamEvent::ToolCallDelta {
+            id: "call_defensive".into(),
+            name: "bash".into(),
+            arguments_delta: "{\"cmd\":".into(),
+        });
+        assert_eq!(f1.len(), 1);
+        let j1: Value = serde_json::from_str(f1[0].trim().strip_prefix("data: ").unwrap()).unwrap();
+        let tc1 = &j1["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc1["index"], 0);
+        assert_eq!(tc1["id"], "call_defensive");
+        assert_eq!(tc1["type"], "function");
+        assert_eq!(tc1["function"]["name"], "bash");
+        assert_eq!(tc1["function"]["arguments"], "{\"cmd\":");
+
+        let f2 = enc.encode_event(&StreamEvent::ToolCallDelta {
+            id: "call_defensive".into(),
+            name: "bash".into(),
+            arguments_delta: "\"ls\"}".into(),
+        });
+        assert_eq!(f2.len(), 1);
+        let j2: Value = serde_json::from_str(f2[0].trim().strip_prefix("data: ").unwrap()).unwrap();
+        let tc2 = &j2["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc2["index"], 0);
+        assert!(tc2.get("id").is_none());
+        assert_eq!(tc2["function"]["arguments"], "\"ls\"}");
     }
 }

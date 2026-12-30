@@ -41,7 +41,7 @@ impl RequestLimits {
             max_output_tokens: env::var("UNILLM_MAX_OUTPUT_TOKENS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(16_384),
+                .unwrap_or(65_536),
         }
     }
 }

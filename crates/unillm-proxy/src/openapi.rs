@@ -40,7 +40,7 @@ pub fn openapi_spec() -> Value {
         v
     };
 
-    json!({
+    let mut spec = json!({
         "openapi": "3.0.3",
         "info": {
             "title": "unillm-proxy",
@@ -327,7 +327,20 @@ pub fn openapi_spec() -> Value {
                 }
             }
         }
-    })
+    });
+    spec["paths"]["/models"] = json!({
+        "get": {
+            "tags": ["system"],
+            "summary": "List available models (alias of /v1/models)",
+            "description": "Alias of GET /v1/models for clients that strip /v1 when listing models (e.g. dsh).",
+            "security": [{ "dataBearer": [] }],
+            "responses": {
+                "200": { "description": "OpenAI models list object." },
+                "401": data_unauthorized
+            }
+        }
+    });
+    spec
 }
 
 /// The Scalar interactive-docs HTML, which renders `/openapi.json`.

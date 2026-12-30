@@ -41,7 +41,7 @@ use tracing::Instrument;
 use crate::config::RequestLimits;
 use crate::inbound::{Format, detect_format, parse_request};
 use crate::metrics::{CacheOutcome, Metrics, RequestObservation};
-use crate::middleware::auth::{authenticate, extract_token, reject_query_key, require_scope};
+use crate::middleware::auth::{authenticate, extract_data_token, reject_query_key, require_scope};
 use crate::middleware::cache::{
     CacheConfig, cache_key, cacheable, decode_response, encode_response,
 };
@@ -140,6 +140,7 @@ impl AppState {
 /// Build the proxy `Router`.
 pub fn build_app(state: AppState) -> Router {
     Router::new()
+        .route("/models", get(list_v1_models))
         .route("/v1/models", get(list_v1_models))
         .route("/v1/chat/completions", post(proxy))
         .route("/v1/responses", post(proxy))
@@ -234,7 +235,7 @@ async fn list_v1_models(State(state): State<AppState>, req: Request) -> Response
     if let Err(e) = reject_query_key(req.uri()) {
         return error_response(&e);
     }
-    let token = extract_token(req.headers());
+    let token = extract_data_token(req.headers());
     let key = match authenticate(&*state.stores.keys, token.as_deref(), &state.key_pepper).await {
         Ok(k) => k,
         Err(e) => return error_response(&e),
@@ -416,7 +417,7 @@ async fn custom_plugin_route(State(state): State<AppState>, req: Request) -> Res
     let (token, plugin_headers) = {
         let headers = req.headers();
         (
-            extract_token(headers),
+            extract_data_token(headers),
             sanitize_headers_for_plugins(headers),
         )
     };
@@ -632,7 +633,7 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
                 .get("x-unillm-response-format")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned),
-            extract_token(headers),
+            extract_data_token(headers),
             sanitize_headers_for_plugins(headers),
         )
     };

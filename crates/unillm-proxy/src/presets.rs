@@ -407,15 +407,10 @@ pub fn render_client_preset(
             } else {
                 v1.clone()
             };
-            let api_key = key_value
-                .clone()
-                .unwrap_or_else(|| "$UNILLM_API_KEY".to_string());
             let mut model_map = Map::new();
             for m in &models {
-                model_map.insert(
-                    format!("unillm/{m}"),
-                    json!({ "name": m, "contextWindow": 128000 }),
-                );
+                // Command Code automatically prepends `<provider_id>/` to every key in `models`.
+                model_map.insert(m.clone(), json!({ "name": m, "contextWindow": 128000 }));
             }
             let doc = json!({
                 "provider": {
@@ -423,7 +418,8 @@ pub fn render_client_preset(
                         "name": "unillm Proxy",
                         "baseURL": base,
                         "api": api,
-                        "apiKey": api_key,
+                        // Command Code rejects raw secrets in providers.json; always reference env var.
+                        "apiKey": "$UNILLM_API_KEY",
                         "models": Value::Object(model_map),
                     }
                 }
@@ -442,6 +438,8 @@ pub fn render_client_preset(
                 cli_command,
                 notes: vec![
                     "Wire format: openai-completions (default) | openai-responses | anthropic-messages."
+                        .into(),
+                    "Command Code rejects raw secrets in providers.json; export UNILLM_API_KEY in your shell."
                         .into(),
                 ],
             }
@@ -481,13 +479,16 @@ pub fn render_client_preset(
             }
         }
         ClientPresetId::ClaudeCode => {
-            let doc = json!({
-                "env": {
-                    "ANTHROPIC_BASE_URL": proxy,
-                    "ANTHROPIC_AUTH_TOKEN": key_or_placeholder,
-                    "ANTHROPIC_MODEL": model,
-                }
-            });
+            let mut env_map = Map::new();
+            env_map.insert("ANTHROPIC_BASE_URL".into(), json!(proxy));
+            if let Some(ref k) = key_value {
+                env_map.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(k));
+            }
+            env_map.insert("ANTHROPIC_MODEL".into(), json!(model));
+            env_map.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), json!(model));
+            env_map.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), json!(model));
+            env_map.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), json!(model));
+            let doc = json!({ "env": Value::Object(env_map) });
             RenderedClientConfig {
                 id: "claude-code",
                 name: "Claude Code",
@@ -506,7 +507,9 @@ pub fn render_client_preset(
                 ],
                 cli_command,
                 notes: vec![
-                    "Uses Bearer auth (ANTHROPIC_AUTH_TOKEN), which unillm accepts on /v1/messages."
+                    "unillm accepts both ANTHROPIC_AUTH_TOKEN (Bearer) and ANTHROPIC_API_KEY (x-api-key) on /v1/messages."
+                        .into(),
+                    "ANTHROPIC_AUTH_TOKEN is omitted from settings.json unless --api-key is passed so shell env vars are not overwritten."
                         .into(),
                 ],
             }
@@ -825,14 +828,20 @@ mod tests {
 
     #[test]
     fn commandcode_wire_formats() {
-        let r = render_client_preset(ClientPresetId::CommandCode, &opts()).unwrap();
+        let mut o = opts();
+        o.api_key = Some("sk-must-not-inline".into());
+        let r = render_client_preset(ClientPresetId::CommandCode, &o).unwrap();
         let v: Value = serde_json::from_str(&r.content).unwrap();
         assert_eq!(v["provider"]["unillm"]["api"], "openai-completions");
         assert_eq!(
             v["provider"]["unillm"]["baseURL"],
             "http://127.0.0.1:8080/v1"
         );
-        assert!(v["provider"]["unillm"]["models"]["unillm/deepseek-chat"].is_object());
+        // Never inline raw secrets; always reference $UNILLM_API_KEY.
+        assert_eq!(v["provider"]["unillm"]["apiKey"], "$UNILLM_API_KEY");
+        // Unprefixed model keys (Command Code prepends `<provider_id>/`).
+        assert!(v["provider"]["unillm"]["models"]["deepseek-chat"].is_object());
+        assert!(v["provider"]["unillm"]["models"]["unillm/deepseek-chat"].is_null());
 
         let mut o = opts();
         o.wire_api = Some("anthropic-messages".into());
@@ -846,6 +855,28 @@ mod tests {
 
     #[test]
     fn claude_deepseek_openai_shapes_and_inline_key() {
+        // Without api_key, ANTHROPIC_AUTH_TOKEN is omitted so shell env vars win.
+        let r_no_key = render_client_preset(ClientPresetId::ClaudeCode, &opts()).unwrap();
+        let v_no_key: Value = serde_json::from_str(&r_no_key.content).unwrap();
+        assert_eq!(
+            v_no_key["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:8080"
+        );
+        assert!(v_no_key["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert_eq!(v_no_key["env"]["ANTHROPIC_MODEL"], "qwen4-35b-a3b");
+        assert_eq!(
+            v_no_key["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+            "qwen4-35b-a3b"
+        );
+        assert_eq!(
+            v_no_key["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+            "qwen4-35b-a3b"
+        );
+        assert_eq!(
+            v_no_key["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+            "qwen4-35b-a3b"
+        );
+
         let mut o = opts();
         o.api_key = Some("sk-abc\"$x".into());
         let r = render_client_preset(ClientPresetId::ClaudeCode, &o).unwrap();

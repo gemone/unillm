@@ -28,13 +28,32 @@ pub fn reject_query_key(uri: &Uri) -> Result<(), CoreError> {
 pub fn extract_token(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
         if let Some(rest) = value.strip_prefix("Bearer ") {
-            return Some(rest.trim().to_string());
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
     headers
         .get("x-unillm-key")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extract a data-plane virtual key from `Authorization: Bearer <token>`, `X-Unillm-Key: <token>`,
+/// or Anthropic/DeepSeek-compatible `x-api-key: <token>`. Admin endpoints continue using
+/// [`extract_token`] so `x-api-key` never satisfies `/admin/*`.
+pub fn extract_data_token(headers: &HeaderMap) -> Option<String> {
+    extract_token(headers).or_else(|| {
+        headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 /// Resolve and validate a virtual key from its secret. `Ok` only if the key exists and is active
@@ -160,6 +179,53 @@ mod tests {
             HeaderValue::from_static("Bearer  sk-spaced "),
         );
         assert_eq!(extract_token(&h).as_deref(), Some("sk-spaced"));
+
+        // Empty/whitespace-only Bearer or X-Unillm-Key is ignored.
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer   "));
+        h.insert("x-unillm-key", HeaderValue::from_static("sk-fallback"));
+        assert_eq!(extract_token(&h).as_deref(), Some("sk-fallback"));
+
+        let mut h = HeaderMap::new();
+        h.insert("x-unillm-key", HeaderValue::from_static("   "));
+        assert!(extract_token(&h).is_none());
+
+        // extract_token does NOT accept x-api-key (admin endpoints stay Bearer/X-Unillm-Key only).
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static("sk-anthropic"));
+        assert!(extract_token(&h).is_none());
+    }
+
+    #[test]
+    fn extract_data_token_precedence_and_empty_handling() {
+        // Falls back to x-api-key when Bearer and X-Unillm-Key are absent/empty.
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static("  sk-ant  "));
+        assert_eq!(extract_data_token(&h).as_deref(), Some("sk-ant"));
+
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer   "));
+        h.insert("x-unillm-key", HeaderValue::from_static(""));
+        h.insert("x-api-key", HeaderValue::from_static("sk-ant"));
+        assert_eq!(extract_data_token(&h).as_deref(), Some("sk-ant"));
+
+        // X-Unillm-Key beats x-api-key.
+        let mut h = HeaderMap::new();
+        h.insert("x-unillm-key", HeaderValue::from_static("sk-uni"));
+        h.insert("x-api-key", HeaderValue::from_static("sk-ant"));
+        assert_eq!(extract_data_token(&h).as_deref(), Some("sk-uni"));
+
+        // Authorization Bearer beats both.
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer sk-b"));
+        h.insert("x-unillm-key", HeaderValue::from_static("sk-uni"));
+        h.insert("x-api-key", HeaderValue::from_static("sk-ant"));
+        assert_eq!(extract_data_token(&h).as_deref(), Some("sk-b"));
+
+        // Empty x-api-key → None.
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static("   "));
+        assert!(extract_data_token(&h).is_none());
     }
 
     #[test]
