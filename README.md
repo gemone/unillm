@@ -55,11 +55,61 @@ curl -s localhost:8080/v1/chat/completions \
   -H "content-type: application/json" \
   -d '{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}'
 
-# 4. Manage via the admin API / CLI.
+# 4. Manage via the Admin CLI (full 1:1 parity with Web UI; add `-o json` for scripting).
 export UNILLM_PROXY_URL=http://127.0.0.1:8080
-unillm-proxy admin keys create --tenant 00000000-0000-0000-0000-000000000000 --scope data
-unillm-proxy admin routes create --json '{"alias":"gpt-4o","provider":"openai","native_model":"gpt-4o"}'
-unillm-proxy admin usage
+export UNILLM_ADMIN_TOKEN=<your-admin-token>
+unillm-proxy admin status
+unillm-proxy admin providers list
+unillm-proxy admin keys create --scope data --rpm 60
+unillm-proxy admin routes create --alias gpt-4o --provider openai --native-model gpt-4o
+unillm-proxy admin logs --follow
+unillm-proxy admin metrics summary
+```
+
+### Admin CLI (1:1 parity with Web UI)
+
+Every feature in `/ui` is available from `unillm-proxy admin` with human-readable tables by default
+and `-o json` (`--output json`) for scripting (`jq`, CI). Global flags: `--url <URL>`,
+`--token <TOKEN>`, `-o <table|json>`.
+
+```bash
+# Overview dashboard
+unillm-proxy admin status
+
+# Providers & weighted key pools
+unillm-proxy admin providers list | get <name>
+unillm-proxy admin providers create --name local --provider-type openai --base-url http://127.0.0.1:8000/v1 --api-key sk-local
+unillm-proxy admin providers update local --timeout-secs 30   # or --clear-timeout / --clear-plugins
+unillm-proxy admin providers enable local | disable local | delete local
+unillm-proxy admin providers add-key local --key-name backup --api-key sk-2 --weight 0.3
+unillm-proxy admin providers update-key local <id> --weight 0.5
+unillm-proxy admin providers reset-key-health local <id>
+unillm-proxy admin providers preset deepseek --api-key sk-...
+
+# Models & routes
+unillm-proxy admin models list | create --provider openai --native-model gpt-4o --price-in 2.5 --price-out 10
+unillm-proxy admin models update --provider openai --native-model gpt-4o --enabled false
+unillm-proxy admin models delete openai gpt-4o
+unillm-proxy admin routes list | create --alias fast --provider openai --native-model gpt-4o-mini --fallback anthropic:claude-sonnet-4-6
+unillm-proxy admin routes update --alias fast --provider openai --native-model gpt-4o --priority 10
+unillm-proxy admin routes delete fast
+
+# Virtual keys & plugins
+unillm-proxy admin keys list | create --scope data --allow-model gpt-4o --rpm 60 --budget-daily-tokens 200000
+unillm-proxy admin keys update <id> --rpm 120 | revoke <id>
+unillm-proxy admin plugins list | runtime | capabilities
+unillm-proxy admin plugins create --name guard --endpoint http://127.0.0.1:50051 --hook on_request --scope scoped
+unillm-proxy admin plugins enable <id> | disable <id> | delete <id>
+
+# Logs, usage, metrics, cache, presets & CLI playground
+unillm-proxy admin logs --limit 50           # add -f/--follow to live-tail
+unillm-proxy admin usage --group-by model    # --from / --to (RFC 3339), --key-id, --model
+unillm-proxy admin metrics summary           # add -w/--watch to refresh live
+unillm-proxy admin metrics config get | set --rate-window-secs 120 --prefix unillm
+unillm-proxy admin metrics raw --filter unillm_requests
+unillm-proxy admin cache                     # optional --scope / --key-hash
+unillm-proxy admin presets
+unillm-proxy admin test --model gpt-4o --endpoint chat --prompt "hello"   # uses UNILLM_API_KEY / UNILLM_SEED_KEY
 ```
 
 Operational endpoints (no auth unless noted):

@@ -225,6 +225,14 @@ pub struct NewProvider {
 }
 
 /// Partial update for a provider row (`PATCH /admin/providers/:name`).
+fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(de).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateProvider {
     #[serde(default)]
@@ -233,7 +241,7 @@ pub struct UpdateProvider {
     pub base_url: Option<String>,
     #[serde(default)]
     pub default_headers: Option<HashMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub timeout_secs: Option<Option<i32>>,
     #[serde(default)]
     pub max_retries: Option<i32>,
@@ -394,6 +402,18 @@ pub struct UsageBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_provider_timeout_secs_double_option() {
+        let omitted: UpdateProvider = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.timeout_secs, None);
+
+        let cleared: UpdateProvider = serde_json::from_str(r#"{"timeout_secs":null}"#).unwrap();
+        assert_eq!(cleared.timeout_secs, Some(None));
+
+        let set: UpdateProvider = serde_json::from_str(r#"{"timeout_secs":30}"#).unwrap();
+        assert_eq!(set.timeout_secs, Some(Some(30)));
+    }
 
     #[test]
     fn group_by_parse_all_dims_and_case_insensitive() {

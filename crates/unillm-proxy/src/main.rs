@@ -32,7 +32,6 @@ fn init_tracing() {
 
 #[tokio::main]
 async fn main() {
-    init_tracing();
     let cli = Cli::parse();
     match cli.command {
         Some(TopCmd::Init { output, force }) => match unillm_proxy::cli::run_init(&output, force) {
@@ -69,13 +68,21 @@ async fn main() {
                 std::process::exit(1);
             }
         },
-        Some(TopCmd::Admin { cmd }) => {
-            if let Err(e) = unillm_proxy::cli::run_admin(cmd).await {
+        Some(TopCmd::Admin {
+            url,
+            token,
+            output,
+            cmd,
+        }) => {
+            if let Err(e) = unillm_proxy::cli::run_admin_with(cmd, url, token, output).await {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
         }
-        Some(TopCmd::Serve) | None => serve().await,
+        Some(TopCmd::Serve) | None => {
+            init_tracing();
+            serve().await;
+        }
     }
 }
 

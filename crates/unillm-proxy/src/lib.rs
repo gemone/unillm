@@ -6,6 +6,7 @@
 
 pub mod admin;
 pub mod cli;
+pub mod cli_format;
 pub mod config;
 pub mod inbound;
 pub mod metrics;

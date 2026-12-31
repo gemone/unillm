@@ -7,6 +7,52 @@ All notable changes to this project are documented here. The format is based on
 The full design contract lives in [`DESIGN.md`](./DESIGN.md); this file records what each
 release actually shipped.
 
+## [0.4.0] — 2026-12-31
+
+Adds full 1:1 Admin CLI parity with the Web UI (`/ui`), clean table and JSON output modes,
+data-plane `x-api-key` auth, `GET /models` alias, and live coding-agent streaming/compatibility
+fixes verified against Codex CLI, Claude Code, OpenCode, and Command Code.
+
+### Added
+
+- **Full Admin CLI parity (`unillm-proxy admin`)** — complete headless management matching every
+  Web UI panel: `status` (alias `overview`), `providers` (`list`, `get`, `create`/`upsert`,
+  `update` w/ `--clear-timeout` & `--clear-plugins`, `enable`, `disable`, `delete`, `add-key`,
+  `update-key`, `delete-key`, `reset-key-health`, `preset`), `provider-keys`, `models`, `routes`
+  (w/ `--fallback` & `--plugin`), `keys` (auto-UUID `--tenant` & default `data` scope), `plugins`
+  (`runtime`, `capabilities`, `enable`/`disable`), `logs` (w/ `-f/--follow` live tail), `usage`
+  (w/ `--from`/`--to`/`--group-by`), `metrics` (`summary [--watch]`, `config get|set`,
+  `raw [--filter]`), `cache`, `presets`, and `test` (CLI Playground supporting `chat`, `responses`,
+  `messages`, and `--stream` using a virtual key without `UNILLM_ADMIN_TOKEN`).
+- **Terminal table & JSON output (`cli_format.rs`)** — zero-dependency aligned tables by default
+  plus global `--url`, `--token`, and `-o/--output <table|json>` flags. Moved `init_tracing()` into
+  `serve()` so CLI stdout is clean and pipeable to `jq`.
+- **Data-plane `x-api-key` auth & `GET /models` alias** — `extract_data_token` accepts
+  `Authorization: Bearer`, `X-Unillm-Key`, and `x-api-key` on data-plane routes (while keeping
+  `/admin/*` strictly Bearer/`X-Unillm-Key`), and `GET /models` aliases `GET /v1/models` (reserved
+  against custom plugin routes).
+
+### Fixed
+
+- **Streaming CC `tool_calls` drop `id`/`type`/`function.name`** — `CcDecoder` now emits
+  `OutputItemAdded(Item::FunctionCall)` before `ToolCallDelta`s (synthesizing `call_{idx}` when
+  missing), and `CcStreamEncoder` defensively includes `id`, `type: "function"`, and
+  `function.name` on the first unseen tool-call delta chunk (fixes OpenCode and strict OpenAI SDK
+  streaming tool calls).
+- **Default `max_output_tokens` cap too low for coding agents** — bumped default from `16_384` to
+  `65_536` so Claude Code and OpenCode (default 32k requests) work out of the box.
+- **Coding-agent presets** — Command Code now emits unprefixed model keys and always references
+  `$UNILLM_API_KEY`; Claude Code sets `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL` and omits
+  `ANTHROPIC_AUTH_TOKEN` unless `--api-key` is passed so shell env vars are not overwritten.
+- **Provider `timeout_secs` clearing** — added `deserialize_double_option` on
+  `UpdateProvider::timeout_secs` so explicit `null` clears to `NULL` in SQLite and PostgreSQL
+  (both Web UI and CLI `--clear-timeout`).
+- **Transactional `insert_request_log`** — wrapped `request_logs` and `usage` inserts in a single
+  DB transaction in both SQLite and PostgreSQL stores (fixes CI race in
+  `data_plane_logs_request_and_usage`).
+- **`format_created_key` secret display** — aligned table formatter with `CreateKeyResponse`'s
+  `{ id, key_id, key }` payload so the one-time plaintext secret is displayed clearly.
+
 ## [0.3.0] — 2026-12-30
 
 Adds native OpenAI Responses API support (Codex CLI compatible), quick-connect presets for popular

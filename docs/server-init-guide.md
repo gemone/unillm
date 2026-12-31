@@ -237,7 +237,27 @@ non-JSON targets refuse to overwrite unless `--force`. Use `--output <path>` to 
 `/ui → Overview → Quick Connect Coding Agents` and `GET /admin/presets`; `/ui → Providers → Add
 Provider` also offers one-click upstream presets.
 
-## 6. Optional Features
+## 6. Manage Everything via CLI (1:1 with Web UI)
+
+Every Web Console panel can be operated headlessly with `unillm-proxy admin` (default table output; pass `-o json` for scripting, `--url` to override `UNILLM_PROXY_URL`, `--token` to override `UNILLM_ADMIN_TOKEN`):
+
+| Web UI Section | CLI Command |
+| --- | --- |
+| **Overview / Health** | `unillm-proxy admin status` |
+| **Providers & Keys** | `unillm-proxy admin providers list \| get \| create \| update \| enable \| disable \| delete \| add-key \| update-key \| delete-key \| reset-key-health \| preset` |
+| **Flat Provider Keys** | `unillm-proxy admin provider-keys list \| create \| update \| delete \| reset-health` |
+| **Models Catalog** | `unillm-proxy admin models list \| create \| update \| delete` |
+| **Routes** | `unillm-proxy admin routes list \| create \| update \| delete` |
+| **Virtual Keys** | `unillm-proxy admin keys list \| create \| update \| revoke` |
+| **Proto Plugins** | `unillm-proxy admin plugins list \| runtime \| capabilities \| create \| update \| enable \| disable \| delete` |
+| **Request Logs** | `unillm-proxy admin logs --limit 50` (add `-f/--follow` to live-tail) |
+| **Usage & Cost** | `unillm-proxy admin usage --group-by <key\|model\|provider\|day>` |
+| **Metrics & Config** | `unillm-proxy admin metrics summary [--watch]` · `config get \| set` · `raw [--filter]` |
+| **Cache Flush** | `unillm-proxy admin cache [--scope ...] [--key-hash ...]` |
+| **Quick Connect Presets** | `unillm-proxy admin presets` · `unillm-proxy connect <target>` |
+| **Playground** | `unillm-proxy admin test --model <alias> --endpoint <chat\|responses\|messages> --prompt "..."` (uses `UNILLM_API_KEY` or `UNILLM_SEED_KEY`; no admin token required) |
+
+## 7. Optional Features
 
 - **Response Cache**: set `UNILLM_CACHE_ENABLED=true` and `UNILLM_CACHE_TTL=300` (exact-hash cache scoped per virtual key; non-stream 2xx only).
 - **Proto / gRPC Plugins**: run `unillm_example_plugin` alongside `UNILLM_PLUGINS_CONFIG=examples/plugins/plugins.json`, or register dynamically via `/ui → Proto Plugins`. See [`examples/plugins/README.md`](../examples/plugins/README.md) and the plugin authoring skill in [`.agents/skills/unillm-plugin-authoring/SKILL.md`](../.agents/skills/unillm-plugin-authoring/SKILL.md).
